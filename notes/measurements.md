@@ -152,14 +152,14 @@ and the rows marked SC H4. SC H4 is the Qwen3.8 default and ran about 3% slower 
 
 The batching section, the self-calibrated comparison and rows
 marked "new base" are on exllamav3 0662fac + our patches (the previous base) and TabbyAPI 2fd6cc7; "Current base"
-tracks each move from 9cc3bd1 through v1.6.5, v1.6.6, v1.6.7, `b053208`, `ba40190`, `ee128030`, and `e900f844` to the current base `889cdeb9` (v1.7.1 + 29); the rest are on the old base (exllamav3 f1cf869 + the single-request
+tracks each move from 9cc3bd1 through v1.6.5, v1.6.6, v1.6.7, `b053208`, `ba40190`, `ee128030`, `e900f844`, and `889cdeb9` to the current base `7c6c5b1f` (`v1.7.4` + 77); the rest are on the old base (exllamav3 f1cf869 + the single-request
 patches, TabbyAPI f07131c). Context sizes like "80k" mean the server's `max_seq_len`/`cache_size` (80k = 81,920
 tokens).
 
 ### RDNA4 WMMA comparison
 
-This separate test compares plain ExLlamaV3 `dev` at `7c6c5b1f` with the RDNA4 rebase at `53b2b117`.
-The [installer](../setup/versions.sh) still pins `889cdeb9`. These runs used an RX 9070 XT (16 GB), Ryzen 7 9700X,
+This comparison tests plain ExLlamaV3 `dev` at `7c6c5b1f` against the 6-commit RDNA4 rebase at `53b2b117`.
+[`setup/versions.sh`](../setup/versions.sh) now pins `7c6c5b1f` + `53b2b117` + TabbyAPI `993867f`. These runs used an RX 9070 XT (16 GB), Ryzen 7 9700X,
 32 GB RAM and ROCm 7.2 with `reasoning_effort="high"` and a 32k Q4 KV cache. All rates are decode tokens per second.
 
 | Qwen4-35B-A3B · 3.65 bpw | Batch 1 | Batch 4 |
@@ -175,6 +175,9 @@ The [installer](../setup/versions.sh) still pins `889cdeb9`. These runs used an 
 | Full RDNA4 WMMA with half-integer `mul1` | 83.20 (4.82×) | 118.81 (4.27×) |
 
 Gains compare each run against plain upstream at the same batch size. We benchmarked Muse-Glimmer separately from the [launcher profiles](../README.md#profiles) for Qwen4, Qwen3.8 and Inkling.
+
+- **`EXL3_DFLASH2_HOST_CB=1` (upstream default `2d8a9cd6`, exported in `setup/env.sh`):** 100% bit-exact selector parity (`pred_eq=True`, `succ_eq=True`, `walk_eq=True`, `conf_diff=0`) against `0` on both Qwen4 (`-244 MiB` VRAM, `21.93` vs `22.35 ms/step` at `bs=1`) and Muse-Glimmer-1.5 (`-197 MiB` VRAM).
+- **Live TabbyAPI `993867f` smoke test (`7c6c5b1f` + `53b2b117`, Qwen4 256k Q4 KV, 4 slots, `SPLIT=128`, vision offloaded, DFlash2 BF16):** ready in `15.04 s` (model load `10.9 s`) at `14,170.5 MiB` card VRAM (`~2.1 GiB` headroom), **`179.9 tok/s`** decode at default `reasoning_effort="high"` (`55.8%` DFlash2 accept, cleanly separated `reasoning_content`/`content`), and **`134.5 tok/s`** decode (`316.7 tok/s` prefill, exact answer `391`) with the OpenAI `medium` → `high` alias.
 
 ### Qwen4-35B-A3B (2026-12-04)
 
@@ -740,7 +743,14 @@ same chart: 0.0306.
 
 ### Current base (since 2026-10-12)
 
-#### 889cdeb9 (since 2026-12-09)
+#### 7c6c5b1f (since 2026-12-20)
+
+Since 2026-12-20 the recipe builds ExLlamaV3 `7c6c5b1f` (`dev`, `v1.7.4` + 77 commits: upstream [#713](https://github.com/turboderp-org/exllamav3/pull/713) looped DFlash2 for Inkling, `2d8a9cd6` `EXL3_DFLASH2_HOST_CB=1` default, [#641](https://github.com/turboderp-org/exllamav3/pull/641) adaptive draft reach cut, QSA/DSA hot-token cache, SoloSpec & fused LoRA GEMM, gfx1201 quantizer speedups, loader VRAM accounting fixes, and NemoChonk/MXFP4/NoPE sparse MQA kernels) with the clean 6-commit RDNA4 rebase (`53b2b117`, adding half-integer `1.5/2.5/3.5 bpw mul1` WMMA GEMV and the Muse-Glimmer DFlash2 `pre_scale` fix) and TabbyAPI `main` `993867f` unchanged.
+
+- **Unit & kernel parity (`53b2b117`):** `401 passed, 1 skipped` (4 upstream-pre-existing failures reproduced identically on unpatched `7c6c5b1f`); `test_gemv32.py` passed all 11 integer-bitrate projections (`1..32` rows, up to `4.33×` WMMA vs fallback); `test_half_wmma.py` passed all 5 half-integer `3.5 bpw mul1` projections (`2..32` rows, bit-identical row-tile invariance, up to `4.37×`); `EXL3_DFLASH2_HOST_CB=1` vs `0` matched bit-for-bit (`walk_eq=True`, `-244 MiB` VRAM on Qwen4, `-197 MiB` on Muse-Glimmer-1.5).
+- **A/B & live TabbyAPI `993867f` smoke test:** see [RDNA4 WMMA comparison](#rdna4-wmma-comparison) above (`15.04 s` ready, `14,170.5 MiB` VRAM at 256k Q4 KV, `179.9 tok/s` default `high`, `134.5 tok/s` `medium`).
+
+#### 889cdeb9 (2026-12-09 to 2026-12-20)
 
 Since 2026-12-09 the recipe builds `889cdeb9` (`dev`, v1.7.1 + 29 commits: upstream `7aba3edf` resolving [#706](https://github.com/turboderp-org/exllamav3/issues/706) via `EXL3_MOE_SHARED_STREAM=auto`, `069598ed` ROCm `hd_pad=256` attention tuning, `ace41b25` C++ GDN rewind jobs, `e7a7bf42` GEMM/GEMV autotuner, `d5bac3c6` Triton FP fusion guard, `#705`/`#710` `cache_salt`) with 14 commits (`wt-rdna4-889cdeb9` at `b94aac9e`, dropping our old `EXL3_MOE_SHARED_STREAM=0` patch and removing the `setup/env.sh` override), and TabbyAPI `main` `4d49d47` unchanged.
 
@@ -847,7 +857,7 @@ Measured live through unmodified TabbyAPI `4d49d47` + `e900f844` (`81e554f2`-equ
 
 ##### Radiance 2.6.0 vs ExLlamaV3 head-to-head (2026-12-08)
 
-Literal 1-to-1 comparison on Parth's same RX 9070 XT + Ryzen 7 9700X + 32 GB DDR5 (Fedora 45, KDE desktop ~1.0–1.1 GB idle, `logs/radiance_h2h/h2h_summary.md`), running both the `willeyh-git/moe-offload-bench` (`llm-bench`) greedy protocol and matched proper sampling (`code T=0.6`, `prose T=0.7`, `top_p=0.95`, `top_k=20`, 512 tokens, thinking off) against [Radiance 2.6.0](https://github.com/StillDeadcode/radiance) (`stilldeadcode/radiance@sha256:faa9d6fd...`, rootless Podman with `--security-opt seccomp=unconfined` and raised `RLIMIT_MEMLOCK`). Different quant formats and drafters (EXL3 `3.65bpw_h5_ng8` + DFlash2 BF16 vs `.rad` `iq4r-v4` / `iq3r-v4` + bundled adaptive 3-token DFlash2; not quality-matched):
+Literal 1-to-1 comparison on Parth's same RX 9070 XT + Ryzen 7 9700X + 32 GB DDR5 (Fedora 45, KDE desktop ~1.0–1.1 GB idle, `logs/radiance_h2h/h2h_summary.md`), running both the `willeyh-git/moe-offload-bench` (`llm-bench`) greedy protocol and matched proper sampling (`code T=0.6`, `prose T=0.7`, `top_p=0.95`, `top_k=20`, 512 tokens, thinking off) against [Radiance 2.6.0](https://codeberg.org/StillDeadcode/radiance) (`stilldeadcode/radiance@sha256:faa9d6fd...`, rootless Podman with `--security-opt seccomp=unconfined` and raised `RLIMIT_MEMLOCK`). Different quant formats and drafters (EXL3 `3.65bpw_h5_ng8` + DFlash2 BF16 vs `.rad` `iq4r-v4` / `iq3r-v4` + bundled adaptive 3-token DFlash2; not quality-matched):
 
 | Metric (Qwen4-35B-A3B, 256k Q4/i4r KV unless noted) | ExLlamaV3 `e900f844` (`SPLIT=128`, `0 mlock`) | Radiance 2.6.0 `iq4r-v4` (`18.5 GiB mlock`) | Radiance 2.6.0 `iq3r-v4` (`18.5 GiB mlock`) |
 |---|---:|---:|---:|

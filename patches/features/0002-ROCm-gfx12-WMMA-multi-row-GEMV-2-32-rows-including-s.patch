@@ -1,9 +1,12 @@
-From dd309fe4c5824dd5db7b3b0ce25771ae46e6776c Mon Sep 17 00:00:00 2001
+From b5052659694d0fe04bc5346fe73b7ca63c37a734 Mon Sep 17 00:00:00 2001
 From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
-Date: Tue, 8 Dec 2026 10:56:09 +0530
-Subject: [PATCH 13/14] ROCm: gfx12 WMMA multi-row GEMV (2-32 rows, including
- sliced mode) on e900f844
+Date: Sun, 20 Dec 2026 00:47:39 +0530
+Subject: [PATCH 2/6] ROCm: gfx12 WMMA multi-row GEMV (2-32 rows, including
+ sliced mode)
 
+Add gfx12 WMMA multi-row GEMV kernels (EXL3_GEMV_WMMA=1) supporting 2-32 rows
+across both single-matrix and multi-matrix/sliced (QKV / GDN QKVZ) dispatch,
+raising EXL3_GEMV_MAX_M default ceiling to 32 rows for batched speculative verify.
 ---
  exllamav3/exllamav3_ext/quant/exl3_gemm.cu    |   8 +-
  .../rocm/quant/exl3_gemv_multirow_rdna.cu     | 430 +++++++++++++++++-
@@ -11,10 +14,10 @@ Subject: [PATCH 13/14] ROCm: gfx12 WMMA multi-row GEMV (2-32 rows, including
  3 files changed, 432 insertions(+), 10 deletions(-)
 
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
-index c8c9544b..e0e94e42 100644
+index 3d05d9e9..9079d85d 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
-@@ -226,9 +226,9 @@ int exl3_gemm_gr
+@@ -231,9 +231,9 @@ int exl3_gemm_gr
      }
  
  #if defined(USE_ROCM)
@@ -26,7 +29,7 @@ index c8c9544b..e0e94e42 100644
          && (!half_k || exl3_rocm_half_gemv_enabled()))
      {
          if (exl3_gemv_multirow_try_launch
-@@ -727,8 +727,8 @@ int exl3_mgemm_gr
+@@ -735,8 +735,8 @@ int exl3_mgemm_gr
  
  #if defined(USE_ROCM)
      // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_mgemv_rdna.cu)
@@ -38,7 +41,7 @@ index c8c9544b..e0e94e42 100644
      {
          if (exl3_mgemv_multirow_try_launch
 diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
-index 6d37f060..72bfb417 100644
+index 1caf94f6..4b0cf00e 100644
 --- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
 +++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
 @@ -68,13 +68,15 @@

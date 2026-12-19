@@ -144,7 +144,7 @@ check its `config.json` for `"codebook": "mul1"`.
 
 ## Radiance 2.6.0 comparison
 
-On the same machine, [Radiance](https://github.com/StillDeadcode/radiance) read long prompts faster,
+On the same machine, [Radiance](https://codeberg.org/StillDeadcode/radiance) read long prompts faster,
 while EXL3 generated code faster at 1M and used less system RAM. Radiance used its own `.rad` quants
 (`iq4r` and `iq3r`) and bundled DFlash2, so the comparison doesn't control for model quality.
 

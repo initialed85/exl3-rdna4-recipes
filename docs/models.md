@@ -13,7 +13,7 @@ The two decode columns show how fast the model generated code with greedy decodi
 
 ## Set up once
 
-**Docker or Podman.** Replace `| bash` in the [installer command](../README.md#container) with `| MODEL=qwen38 bash`
+**Docker or Podman.** Replace `| bash` in the [installer command](../README.md#container-no-host-rocm-or-python-needed) with `| MODEL=qwen38 bash`
 or `| MODEL=inkling bash`. If you already have a clone, use [`container/run.sh`](../container/README.md#run) instead.
 The launcher downloads the selected weights and replaces the running container.
 
@@ -105,7 +105,7 @@ With a 124k prompt, usage peaked at **16,276 MiB** and the allocator recovered a
 For comparison, sampled prose reached 86.1–95.3 tok/s with 1,024-token chunks. On the older `ba40190` and
 `b053208` builds, code ran at 77–83 tok/s solo and 158–166 tok/s across three requests.
 
-[Patch `0008`](../patches/README.md#commit-breakdown) supports DFlash2 on Inkling's looped layers.
+Upstream ExLlamaV3 ([PR #713](https://github.com/turboderp-org/exllamav3/pull/713), included in `7c6c5b1f`) supports DFlash2 on Inkling's looped layers.
 To convert [inco.ai's original draft](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (Apache-2.0) locally, stop the server and run
 `setup/download_models.sh inkling-draft-bf16` followed by `setup/requant_draft.sh inkling`.
 

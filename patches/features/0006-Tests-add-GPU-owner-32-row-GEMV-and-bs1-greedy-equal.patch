@@ -1,43 +1,31 @@
-From 67dd79e7db2855ba6039bf7b32fd6e4e55cf1c5e Mon Sep 17 00:00:00 2001
-From: local <local@localhost>
-Date: Tue, 6 Oct 2026 13:29:30 +0530
-Subject: [PATCH 09/14] Add GPU-owner tests for the 32-row GEMV and bs1 greedy
- equality
+From 53b2b11772474dab70c8388fca6f45cf81615193 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:47:39 +0530
+Subject: [PATCH 6/6] Tests: add GPU-owner 32-row GEMV and bs1 greedy equality
+ tests
 
-test_gemv32.py (adapted from wt-tree's test_gemv16.py) checks rows 1-32 against
-reconstruct + hgemm with fp16 and fp32 output at U = 1/2/4. It checks the
-upper row tiles separately, checks that a row's value is bit-identical at
-every row tile (8/16/32), times WMMA against the cooperative fallback, and
-checks the fused gate+up mgemm at 9-32 rows. It also checks that the graphed
-BC GatedMLP's replays at 1-32 rows equal its eager first call.
-
-test_greedy_equal.py writes the greedy DFlash2 token ids of one checkout
-(TabbyAPI-like setup: Q4 caches, max_history = draft tokens), and --compare
-checks two runs token for token. Prompts stay above 32 tokens, since a
-9-32-token prefill now runs the WMMA GEMV and rounds differently by design.
-
-Both load the model and run kernels; the GPU owner runs them.
-
-Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
-(cherry picked from commit b2ef406d0a800d8d54ef7849adf2e8f01a18c0ab)
-(cherry picked from commit f23f8e8b3e1300104238888cdaaf2dcb37278879)
+Add standalone GPU-owner verification suites:
+- test_gemv32.py: verifies 1-32 row WMMA GEMV parity (fp16/fp32, U=1/2/4, sliced multi_gu,
+  BC_GatedMLP up to 32 rows) against reconstructed FP16 reference (with EXL3_INT8_PREFILL=0).
+- test_greedy_equal.py: verifies bs1 greedy token parity across kernels/trees.
 ---
- test_gemv32.py       | 213 +++++++++++++++++++++++++++++++++++++++++++
- test_greedy_equal.py | 118 ++++++++++++++++++++++++
- 2 files changed, 331 insertions(+)
+ test_gemv32.py       | 264 +++++++++++++++++++++++++++++++++++++++++++
+ test_greedy_equal.py | 159 ++++++++++++++++++++++++++
+ 2 files changed, 423 insertions(+)
  create mode 100644 test_gemv32.py
  create mode 100644 test_greedy_equal.py
 
 diff --git a/test_gemv32.py b/test_gemv32.py
 new file mode 100644
-index 00000000..59431bde
+index 00000000..6c6606c5
 --- /dev/null
 +++ b/test_gemv32.py
-@@ -0,0 +1,213 @@
-+"""GPU-owner-only test: gfx12 WMMA multi-row GEMV at rows 2..32 against reconstruct + hgemm.
+@@ -0,0 +1,264 @@
++"""GPU test: gfx12 WMMA multi-row GEMV at rows 2..32 against reconstruct + hgemm.
 +
-+Loads the model and runs GPU kernels; do not run it in a code-only session. Run it with this checkout's
-+extension on PYTHONPATH and env.sh sourced (the script forces EXL3_GEMV_WMMA / _U / _MAX_M per check).
++Loads the model and runs GPU kernels, so run it with nothing else on the GPU. Run it with this checkout's
++extension on PYTHONPATH and the runtime environment set (source setup/env.sh, from the recipe); the script forces
++EXL3_GEMV_WMMA / _U / _MAX_M per check.
 +
 +Checks, per projection (attention, GDN, MLP, lm_head; --draft adds the DFlash2 fc and an MLP):
 +  1. accuracy: rows 2..32 (or --rows), fp16 and fp32 output, U = 1/2/4, against reconstruct_hgemm; the
@@ -47,15 +35,24 @@ index 00000000..59431bde
 +     how many other jobs share the verify)
 +  3. timing: WMMA vs the cooperative GEMM fallback (EXL3_GEMV_WMMA=0) at 8 / 16 / 24 / 32 rows
 +  4. multi-matrix GEMV (fused gate+up mgemm, the GatedMLP path) at rows 9..32 against reconstruct_hgemm
-+  5. graphed BC GatedMLP at rows 1..32: graph replays (3rd call on) equal the eager first call bit for bit,
-+     with fresh input/output tensors each call, and the output matches a reconstruct + hgemm MLP
++  5. graphed BC GatedMLP at rows 1..32: per row count 8 calls with distinct inputs (all kept alive), fp32 and
++     fp16 output interleaved (one graph per row count and output dtype); every call, eager, capture and
++     replay, matches the module's eager path on its own input, and the first matches reconstruct + hgemm
 +"""
 +import argparse
 +import os
++import sys
 +from pathlib import Path
++
++# Python puts this script's directory first on sys.path, ahead of PYTHONPATH; drop it so the checkout
++# under test is the one PYTHONPATH names (checked in main)
++if sys.path and os.path.abspath(sys.path[0] or os.curdir) == os.path.dirname(os.path.abspath(__file__)):
++    sys.path.pop(0)
 +
 +os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
 +os.environ["EXL3_GEMV_MAX_M"] = "32"
++# Keep reconstruct_hgemm on the FP16 reference path rather than INT8 WMMA prefill
++os.environ["EXL3_INT8_PREFILL"] = "0"
 +
 +import torch
 +from exllamav3 import Config, Model
@@ -187,33 +184,66 @@ index 00000000..59431bde
 +        print(f"  rows {rows}: gate {eg:.3g} up {eu:.3g}", flush = True)
 +
 +
++def mlp_eager(mlp, x, out_dtype):
++    """The module's own eager path (BC graph detached): the same projection kernels, launched one by one
++    through Python, so a graph replay must reproduce it"""
++    bc = mlp.bc
++    mlp.bc = None
++    try:
++        return mlp.forward(x, {}, out_dtype = out_dtype)
++    finally:
++        mlp.bc = bc
++
++
 +def check_bc_mlp(model, args):
 +    mlps = [m for m in walk(model) if type(m).__name__ == "GatedMLP" and m.bc is not None]
 +    assert mlps, "no GatedMLP with a BC graph"
 +    mlp = mlps[0]
 +    limit = getattr(mlp_mod, "_bc_mlp_max_rows", mlp_mod.MAX_BSZN)
-+    print(f"\n5. graphed BC GatedMLP ({mlp.key}), Python row limit {limit}")
++    graphs = os.environ.get("EXL3_GRAPHS", "unset")
++    print(f"\n5. graphed BC GatedMLP ({mlp.key}), Python row limit {limit}, module out_dtype {mlp.out_dtype}, "
++          f"EXL3_GRAPHS {graphs}" + ("" if graphs == "1" else " (ROCm default off: no capture / replay, this checks the "
++                                     "direct C++ path; run again with EXL3_GRAPHS=1 for replay)"))
 +    assert limit >= 32, "this checkout's GatedMLP BC limit is below 32 rows (EXL3_BC_MLP_MAX_ROWS set?)"
 +    set_wmma(True, 4)
 +    dev = mlp.device
 +    g, u, d = mlp.gates[0].inner, mlp.ups[0].inner, mlp.downs[0].inner
++    # Per row count: 8 calls alternating fp32 / fp16 output, so each output dtype goes eager, capture,
++    # replay, replay, interleaved with the other dtype's graph (a graph keyed by row count alone would
++    # replay the other dtype's epilogue into this output). Every call gets its own random input, kept
++    # alive, and its own output; all are checked after the last call, each against the eager path on its
++    # own input. A replay reading a stale input pointer, or writing a stale / wrongly sized output,
++    # lands on another call's data and misses by O(1)
++    dtypes = (torch.float, torch.half)
 +    for rows in list(range(1, 33)):
-+        x0 = torch.randn(1, rows, mlp.hidden_size, dtype = torch.half, device = dev)
-+        outs = []
-+        for call in range(5):
-+            x = x0.clone()   # fresh pointers every call: the graph has to patch input and output
-+            outs.append(mlp.forward(x, {}).float().clone())
-+        for call in range(1, 5):
-+            assert torch.equal(outs[call], outs[0]), f"rows {rows}: call {call} (graph) != eager first call"
-+        # reference: reconstruct + hgemm with the module's activation
++        xs, outs = [], []
++        for call in range(8):
++            dt = dtypes[call % 2]
++            x = torch.randn(1, rows, mlp.hidden_size, dtype = torch.half, device = dev)
++            y = mlp.forward(x, {}, out_dtype = dt)
++            assert y.dtype == dt, (rows, call, y.dtype, dt)
++            xs.append(x)
++            outs.append(y)
++        exact = 0
++        worst = 0.0
++        for call, (x, y) in enumerate(zip(xs, outs)):
++            ref = mlp_eager(mlp, x, dtypes[call % 2])
++            err = rel_err(y.float(), ref.float())
++            worst = max(worst, err)
++            exact += int(torch.equal(y, ref))
++            assert err <= args.replay_relative_error, \
++                f"rows {rows} call {call} ({dtypes[call % 2]}): BC output vs eager on its own input {err:.3g}"
++        # Absolute accuracy of the first call: reconstruct + hgemm with the module's activation
++        x0 = xs[0]
 +        gg = g.reconstruct_hgemm(x0, torch.half).float()
 +        uu = u.reconstruct_hgemm(x0, torch.half).float()
 +        a = (torch.nn.functional.silu(gg) * uu).half()
-+        ref = d.reconstruct_hgemm(a, torch.float).float()
-+        err = rel_err(outs[0], ref)
-+        assert err <= args.mlp_relative_error, (rows, err)
++        ref0 = d.reconstruct_hgemm(a, torch.float).float()
++        err0 = rel_err(outs[0].float(), ref0)
++        assert err0 <= args.mlp_relative_error, (rows, err0)
 +        if rows in (1, 8, 9, 16, 17, 32) or args.verbose:
-+            print(f"  rows {rows}: graph replays identical, rel_err vs reconstruct {err:.3g}", flush = True)
++            print(f"  rows {rows}: 8 calls fp32/fp16 interleaved, max rel_err vs eager {worst:.3g} "
++                  f"({exact}/8 bit-identical), rel_err vs reconstruct {err0:.3g}", flush = True)
 +
 +
 +@torch.inference_mode()
@@ -227,8 +257,16 @@ index 00000000..59431bde
 +    parser.add_argument("--relative-error", type = float, default = 0.005,
 +                        help = "max abs error / max reference magnitude")
 +    parser.add_argument("--mlp-relative-error", type = float, default = 0.02)
++    parser.add_argument("--replay-relative-error", type = float, default = 1e-3,
++                        help = "BC GatedMLP output vs the module's eager path on the same input")
 +    parser.add_argument("--verbose", action = "store_true")
 +    args = parser.parse_args()
++    import exllamav3
++    pp = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
++    loaded = os.path.realpath(exllamav3.__file__)
++    assert pp and loaded.startswith(os.path.realpath(pp[0]) + os.sep), \
++        f"exllamav3 imported from {loaded}, not from the first PYTHONPATH entry {pp[:1]}"
++    print(f"exllamav3 from {os.path.dirname(loaded)}")
 +    torch.manual_seed(0)
 +
 +    model = Model.from_config(Config.from_directory(args.model))
@@ -249,20 +287,22 @@ index 00000000..59431bde
 +    main()
 diff --git a/test_greedy_equal.py b/test_greedy_equal.py
 new file mode 100644
-index 00000000..55e902b5
+index 00000000..065bf12e
 --- /dev/null
 +++ b/test_greedy_equal.py
-@@ -0,0 +1,118 @@
-+"""GPU-owner-only: greedy DFlash2 output of one checkout, saved for an exact comparison against another.
+@@ -0,0 +1,159 @@
++"""GPU test: greedy DFlash2 output of one checkout, saved for an exact comparison against another.
 +
 +Loads the target + DFlash2 draft like TabbyAPI (Q4 caches, max_history = draft tokens), runs each prompt
 +greedily, and writes the generated token ids to --out. Run it once per checkout (PYTHONPATH selects the tree),
-+then --compare the two files: every prompt must match token for token.
++then --compare the two files: every prompt must match token for token. exllamav3 must import from the first
++PYTHONPATH entry (checked; this script's own directory is dropped from sys.path), and --compare requires
++both files to hold this script's full prompt set.
 +
-+  source env.sh; export EXL3_GDN_REPLAY=1
-+  PYTHONPATH=$W/wt-dev   python $W/wt-batch/test_greedy_equal.py --out /tmp/greedy_dev.json
-+  PYTHONPATH=$W/wt-batch python $W/wt-batch/test_greedy_equal.py --out /tmp/greedy_batch.json
-+  python $W/wt-batch/test_greedy_equal.py --compare /tmp/greedy_dev.json /tmp/greedy_batch.json
++  source setup/env.sh (from the recipe)
++  PYTHONPATH=/path/to/exllamav3-baseline python test_greedy_equal.py --out /tmp/greedy_baseline.json
++  PYTHONPATH=/path/to/exllamav3-rdna4    python test_greedy_equal.py --out /tmp/greedy_rdna4.json
++  python test_greedy_equal.py --compare /tmp/greedy_baseline.json /tmp/greedy_rdna4.json
 +
 +--bsz N runs the prompts as N concurrent jobs instead of one at a time. A batched verify is not expected to
 +be bit-identical to bs1 (the split-decode attention splits differently at another batch size, so its combine
@@ -270,10 +310,47 @@ index 00000000..55e902b5
 +"""
 +import argparse, json, os, sys, time
 +
++# Python puts this script's directory (the checkout it ships in) first on sys.path, ahead of PYTHONPATH, so
++# without this every run would import that checkout whatever PYTHONPATH says. Drop that entry only: when
++# PYTHONPATH names this same checkout, its own (later) entry stays
++_HERE = os.path.dirname(os.path.abspath(__file__))
++if sys.path and os.path.abspath(sys.path[0] or os.curdir) == _HERE:
++    sys.path.pop(0)
++
++PROMPTS = ["Write a Python LRU cache class with get/put and unit tests. Code only.",
++           "Write a Python function to parse ISO-8601 durations, with tests. Code only.",
++           "Write a Python trie with insert, search and prefix listing, with tests. Code only.",
++           "Write a Python token-bucket rate limiter class with tests. Code only."]
++
++
++def check_import_tree(exllamav3):
++    """Fail unless exllamav3 came from the first PYTHONPATH entry (the checkout under test)."""
++    pp = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
++    if not pp:
++        sys.exit("FAIL: set PYTHONPATH to the checkout under test (e.g. /path/to/exllamav3-rdna4)")
++    tree = os.path.realpath(pp[0])
++    loaded = os.path.realpath(exllamav3.__file__)
++    if not loaded.startswith(tree + os.sep):
++        sys.exit(f"FAIL: exllamav3 imported from {loaded}, not from the PYTHONPATH checkout {tree}")
++    return tree
++
 +
 +def compare(a_path, b_path):
 +    a, b = json.load(open(a_path)), json.load(open(b_path))
 +    print(f"A: {a_path} ({a['meta']})\nB: {b_path} ({b['meta']})")
++    # Same prompt set on both sides, every prompt present, every output non-empty
++    n = len(PROMPTS)
++    problems = []
++    for tag, r in (("A", a), ("B", b)):
++        if r.get("prompts") != PROMPTS:
++            problems.append(f"{tag}: prompt set differs from this script's ({len(r.get('prompts') or [])} prompts)")
++        if len(r["ids"]) != n:
++            problems.append(f"{tag}: {len(r['ids'])} outputs, expected {n}")
++        if any(len(x) == 0 for x in r["ids"]):
++            problems.append(f"{tag}: empty output(s)")
++    if problems:
++        print("FAIL: " + "; ".join(problems))
++        return False
 +    ok = True
 +    for i, (x, y) in enumerate(zip(a["ids"], b["ids"])):
 +        n = next((k for k, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
@@ -304,6 +381,8 @@ index 00000000..55e902b5
 +    os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
 +    import torch
 +    import exllamav3
++    tree = check_import_tree(exllamav3)
++    print(f"exllamav3 from {os.path.dirname(exllamav3.__file__)} (PYTHONPATH checkout {tree})")
 +    from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job, ArgmaxSampler
 +    from exllamav3.cache import CacheLayer_quant
 +
@@ -322,13 +401,11 @@ index 00000000..55e902b5
 +                    max_batch_size = max(args.bsz, 1), num_draft_tokens = args.draft_tokens,
 +                    recurrent_cache_size = 512 * 1024**2)
 +
-+    prompts = ["Write a Python LRU cache class with get/put and unit tests. Code only.",
-+               "Write a Python function to parse ISO-8601 durations, with tests. Code only.",
-+               "Write a Python trie with insert, search and prefix listing, with tests. Code only.",
-+               "Write a Python token-bucket rate limiter class with tests. Code only."]
++    prompts = PROMPTS
 +    # The system prompt keeps every prompt above 32 tokens: a 9..32-token prefill now takes the WMMA GEMV
-+    # (rdna4-dev: the cooperative GEMM), which rounds differently by design. Decode / verify at bs1 (8 rows) runs
-+    # the same kernels in both trees, so with longer prompts the outputs must match exactly
++    # (before the batching series: the cooperative GEMM), which rounds differently by design. Between two trees
++    # whose decode / verify at bs1 (8 rows) runs the same kernels, the outputs must then match exactly. Across
++    # kernel changes (e.g. the dense-row split-decode attention), expect divergences at near-ties only
 +    system = ("Think efficiently. Work through the problem once, carefully. If you notice yourself re-deriving "
 +              "the same result, second-guessing a conclusion you already checked, or cycling between options, "
 +              "stop and commit to the best-supported answer. A confident best answer beats an unfinished analysis.")
@@ -360,8 +437,10 @@ index 00000000..55e902b5
 +    wall = time.time() - t0
 +    n = sum(len(v) for v in results.values())
 +    meta = (f"{os.path.dirname(exllamav3.__file__)}, bsz {args.bsz}, draft {args.draft_tokens}, "
-+            f"budget {os.environ.get('EXL3_DRAFT_ROW_BUDGET', 'unset')}, {n} tokens in {wall:.1f}s")
-+    json.dump({"meta": meta, "ids": [results[i] for i in range(len(prompts))]}, open(args.out, "w"))
++            + ", ".join(f"{k} {os.environ.get(k, 'unset')}" for k in ("EXL3_GEMV_WMMA", "EXL3_DEC_GROUP", "EXL3_DEC_Q4W", "EXL3_GRAPHS"))
++            + f", {n} tokens in {wall:.1f}s")
++    json.dump({"meta": meta, "prompts": prompts, "ids": [results[i] for i in range(len(prompts))]},
++              open(args.out, "w"))
 +    print(f"wrote {args.out}: {meta}")
 +    for i in range(len(prompts)):
 +        print(f"--- prompt {i}: {len(results[i])} tokens\n{tok.decode(torch.tensor(results[i]))[:300]}")

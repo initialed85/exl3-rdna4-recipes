@@ -1,6 +1,6 @@
 # Container
 
-One image serves all three profiles with RDNA4-patched ExLlamaV3 (`889cdeb9`, v1.7.1 + 29) and TabbyAPI (`4d49d47`).
+One image serves all three profiles with RDNA4-patched ExLlamaV3 (`7c6c5b1f`, `v1.7.4` + dev) and TabbyAPI (`993867f`).
 Weights download once to the host and mount read-only. [Jump to launch commands](#run).
 
 | Profile | Selection | Shared context | DFlash2 draft |
@@ -33,7 +33,7 @@ Rootless Podman on Fedora 44 and 45 used the RX 9070 XT. The full 256k and 1M sw
 - **Qwen4 at native 1M** also passed a [Podman smoke test](../notes/measurements.md#qwen4-35b-a3b-2026-12-04) on an earlier build.
 - **Docker**, the Omarchy default, supports rootful and rootless use. Both paths remain untested.
 
-For `889cdeb9`, use an image built after the rebase.
+For `7c6c5b1f` and TabbyAPI `993867f`, use an image built after the rebase.
 `install.sh`, `container/run.sh` and `entrypoint.sh download` default to Qwen4 (~39.6 GB, 32 GB RAM).
 Existing Qwen3.8 users can pass `MODEL=qwen38` or `MODEL=qwen`.
 

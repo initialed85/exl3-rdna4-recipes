@@ -1,5 +1,5 @@
 diff --git a/doc/env_vars.md b/doc/env_vars.md
-index de3c1b60..57fbbea5 100644
+index 7f4f27ed..649806a0 100644
 --- a/doc/env_vars.md
 +++ b/doc/env_vars.md
 @@ -48,6 +48,34 @@ span-heads head norms, non-EXL3 projections, compander-enabled quant cache, ...)
@@ -37,14 +37,14 @@ index de3c1b60..57fbbea5 100644
  ### `EXL3_BC_ATTN_TRACE` (default: `0`)
  
  Print one line per attention module/cache-layer pair when the graph-captured decode path is
-@@ -137,6 +165,13 @@ Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL
+@@ -144,6 +172,13 @@ Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL
  the decode step of a linear-attention layer runs as one graph-captured C++ call. Set to `0` to
  force the torch path, for A/B testing.
  
 +### `EXL3_BC_MLP_MAX_ROWS` (default: `32`)
 +
 +Most rows (bsz x q_len) the graphed dense GatedMLP path (`BC_GatedMLP`) takes; larger inputs run
-+the eager path. The limit is 32 (`MLP_MAX_ROWS`, which also sizes the shared static scratch), so a
++the eager path. The limit is 32 (`MAX_BSZN`, which also sizes the shared static scratch), so a
 +batched speculative verify up to 4 x 8 rows stays graphed; `8` matches upstream's ROCm limit
 +(`DECODE_MAX_BSZ`). Read at import.
 +
@@ -52,300 +52,84 @@ index de3c1b60..57fbbea5 100644
  
  Prefill of a gated-delta-net / KDA layer runs the fla chunked scan over consecutive sub-ranges
 diff --git a/exllamav3/architecture/dflash2.py b/exllamav3/architecture/dflash2.py
-index 8884b1b0..19d6cf79 100644
+index 84d577c5..d0b451b4 100644
 --- a/exllamav3/architecture/dflash2.py
 +++ b/exllamav3/architecture/dflash2.py
-@@ -68,6 +68,13 @@ class DFlash2Config(DFlashConfig):
-             [float, int], ["dflash_config->output_multiplier", "output_multiplier"], 1.0))
-         self.final_logit_softcapping = float(self.read_cfg(
-             [float, int], ["dflash_config->final_logit_softcapping", "final_logit_softcapping"], 0.0))
-+        # Where the selector softcaps: on the unary logits before the pairwise correction is added (the
-+        # original DFlash2 release), or on the corrected score (Inkling-2-Mini-DFlash2). The walk is an argmax
-+        # and the softcap is monotonic, so "after" amounts to walking the uncapped logits
-+        self.selector_softcap_mode = self.read_cfg(
-+            str, ["dflash_config->selector_softcap_mode", "selector_softcap_mode"], "before_correction")
-+        assert self.selector_softcap_mode in ("before_correction", "after_correction"), \
-+            "DFlash2 selector_softcap_mode must be before_correction or after_correction"
-         assert 0 < self.conv_kernel_size <= self.block_size, \
-             "DFlash2 conv_kernel_size must be positive and no larger than block_size"
-         assert self.conv_group_size > 0 and self.hidden_size % self.conv_group_size == 0, \
-@@ -253,9 +260,35 @@ class DFlash2Model(Model):
-             raise ValueError("DFlash2 mask_token_id is outside the target vocabulary")
-         if target.logit_layer_idx is None:
-             raise ValueError("DFlash2 target has no compatible LM head")
--        if any(not 0 <= layer_id < target.config.num_hidden_layers
--               for layer_id in self.config.target_layer_ids):
-+        # A looped target (Inkling2) runs some layers more than once. Its drafters count taps in layer
-+        # executions, ending at the final norm's output, as its built-in head does
-+        loop_map = getattr(target.config, "loop_layer_map", None)
-+        visits = loop_map() if loop_map is not None else None
-+        # Built from the defaults on every attach and installed only once validated, so attaching to another
-+        # target never keeps the previous one's taps or embedding modules
-+        verifier = {"export_state_layers": set(self.config.target_layer_ids)}
-+        embed_modules = 1
-+        if visits:
-+            from .inkling2_loop_mtp import inkling2_tap_exports
-+            norm = target.modules[target.logit_layer_idx - 1]
-+            if not isinstance(norm, RMSNorm):
-+                raise ValueError("DFlash2: the looped target has no final norm before its head")
-+            verifier = {
-+                "export_state_layers": set(inkling2_tap_exports(visits, list(self.config.target_layer_ids))),
-+                "export_state_norm_keys": {norm.key},
-+            }
-+            # The anchor and mask tokens enter as the target embeds them, through its embedding norm
-+            # (Inkling2LoopModel: Embedding, embed_norm, then the block-state expansion)
-+            embed_norm = target.modules[1]
-+            if not (isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith("embed_norm")):
-+                raise ValueError("DFlash2: the looped target has no embedding norm after its embedding table")
-+            embed_modules = 2
-+        elif any(not 0 <= layer_id < target.config.num_hidden_layers
-+                 for layer_id in self.config.target_layer_ids):
-             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
-+        self.draft_verifier_params.pop("export_state_norm_keys", None)
-+        self.draft_verifier_params.update(verifier)
-+        self.input_layer.embed_modules = embed_modules
-         self.attached_model = weakref.ref(target)
-         self.input_layer.attached_model = weakref.ref(target)
- 
-@@ -285,43 +318,57 @@ class DFlash2Model(Model):
-         # The generator stages the block ids in pinned memory: upload without a host sync
-         anchor = get_for_device(params, "dflash2_anchor_ids", dev)[:, -1]
-         export_conf = params.get("export_draft_conf", False)
-+        cap = self.config.final_logit_softcapping or 0.0
-+        after = getattr(self.config, "selector_softcap_mode", "before_correction") == "after_correction"
-+        # One rule on every head path (dense, sparse, tensor-parallel): the drafter's softcap goes on the unary
-+        # logits before the selector's correction, or on the corrected score after it. The walk is an argmax and the
-+        # softcap monotonic, so "after" walks uncapped logits and caps only the exported confidence. Either way a
-+        # head that softcaps its own output (Inkling2) hands over its logits uncapped, so they're capped once, by
-+        # the drafter's rule. A drafter with no softcap of its own takes the head's output as it is
-+        raw = after or cap > 0.0
-+        topk_cap = 0.0 if after else cap
-+        head_params = {"head_raw_logits": True} if raw else {}
-+        # The head's padding rows are not tokens (Inkling2 pads 200058 ids to 201024)
-+        vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
-         if target.loaded_tp:
-             # Tensor-parallel target: each rank takes the selector's top-k over its vocabulary slice of
-             # the head and the candidates are merged on the output device, so only k ids and scores per
-             # row cross the ranks, never the logits. The drafter stays on one device
-             staged = target.tp_producer.send(state[:, 1:].half())
-             unary, cands = target.tp_dispatch_lm_head_topk(
--                (staged, {}), self.selector.top_k,
--                scale = self.config.output_multiplier, softcap = self.config.final_logit_softcapping or 0.0,
-+                (staged, head_params), self.selector.top_k,
-+                scale = self.config.output_multiplier, softcap = topk_cap,
-             )
-             out, confidence = self.selector.walk_candidates(
-                 to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
-                 return_confidence = export_conf,
-             )
-             if export_conf:
--                params["draft_conf"] = confidence
-+                params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
-             return out
- 
-         lm = target.modules[target.logit_layer_idx]
-         sh = lm.sparse_head
-         flag = params.get("sparse_head") if sh is not None else None
--        if flag is True and sh.ready:
-+        # (a subset smaller than the selector's top-k would hand it empty candidate slots: dense until it grows)
-+        if flag is True and sh.ready and sh.n_active >= self.selector.top_k:
-             # Draft-only sparse vocabulary subset: its top-k candidates go through the same selector walk
-             unary, cands = sh.topk(
-                 lm.prepare_for_device(state[:, 1:].half(), params), self.selector.top_k,
--                scale = self.config.output_multiplier, softcap = self.config.final_logit_softcapping or 0.0,
-+                scale = self.config.output_multiplier, softcap = topk_cap, head_softcap = not raw,
-             )
-             out, confidence = self.selector.walk_candidates(
-                 to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
-                 return_confidence = export_conf,
-             )
-             if export_conf:
--                params["draft_conf"] = confidence
-+                params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
-             return out
--        logits = lm.prepare_for_device(state.half(), params)
--        logits = lm.forward(logits, params)
-+        lm_params = dict(params, **head_params) if raw else params
-+        logits = lm.prepare_for_device(state.half(), lm_params)
-+        logits = lm.forward(logits, lm_params)
-         if flag == "probe":
--            full_ids = torch.argmax(logits[:, 1:, :target.config.vocab_size], dim = -1)
-+            full_ids = torch.argmax(logits[:, 1:, :vocab_size], dim = -1)
-             sparse_ids, _ = sh.argmax(lm.prepare_for_device(state[:, 1:].half(), params))
-             sh.record_probe(full_ids, sparse_ids)
-         # [anchor, path...] and [0, score...] straight from the selector, in the block layout
-@@ -332,15 +379,23 @@ class DFlash2Model(Model):
-         out, confidence = self.selector.walk_block(
-             to_device(state[:, 1:], dev), to_device(logits[:, 1:], dev), anchor,
-             return_confidence = export_conf,
--            vocab_size = target.config.vocab_size,
-+            vocab_size = vocab_size,
-             scale = self.config.output_multiplier,
--            softcap = self.config.final_logit_softcapping,
-+            softcap = topk_cap,
-         )
-         if export_conf:
--            params["draft_conf"] = confidence
-+            params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
-         return out
- 
- 
-+    @staticmethod
-+    def _cap_conf(confidence: torch.Tensor | None, cap: float) -> torch.Tensor | None:
-+        # The winning scores in the trained (softcapped) scale when the walk ran on uncapped logits
-+        if confidence is None or cap <= 0.0:
-+            return confidence
-+        return torch.tanh(confidence / cap) * cap
-+
-+
-     def default_load_shape_dtype(self, chunk_size):
-         return (1, 1), torch.long
- 
-diff --git a/exllamav3/architecture/inkling2_loop_mtp.py b/exllamav3/architecture/inkling2_loop_mtp.py
-index c48f7b9a..1fe041e4 100644
---- a/exllamav3/architecture/inkling2_loop_mtp.py
-+++ b/exllamav3/architecture/inkling2_loop_mtp.py
-@@ -65,18 +65,26 @@ def read_inkling2_mtp_config(config: Config, visits: list[int], key_prefix: str
-     assert not read_dict(config_dict, bool, "q_bias", False) and not read_dict(config_dict, bool, "o_bias", False), \
-         "Inkling2 drafter: expected projections without bias"
- 
--    # Taps. The reference counts layer executions: tap v is the running state before execution v, and the
--    # number of executions stands for the output of the final norm, which has to be the last tap. Here a
--    # layer exports the state it hands on, so tap v is the export of execution v - 1
--    ids = m.target_layer_ids
-+    m.export_layers = inkling2_tap_exports(visits, m.target_layer_ids)
-+    return m
-+
-+
-+def inkling2_tap_exports(visits: list[int], ids: list[int]) -> list[tuple[int, int]]:
-+    """
-+    The (layer, instance) exports for a drafter's target_layer_ids on an Inkling2 target, all but the last tap,
-+    which is the final norm's output. Shared by the built-in head and DFlash2 drafters, which count taps alike.
-+    The reference counts layer executions: tap v is the running state before execution v, and the number of
-+    executions stands for the output of the final norm, which has to be the last tap. Here a layer exports the
-+    state it hands on, so tap v is the export of execution v - 1
-+    """
-     assert ids == sorted(set(ids)) and len(ids) >= 2 and ids[-1] == len(visits) and ids[0] >= 1, \
-         "Inkling2 drafter: target_layer_ids must be ascending layer executions, the last one the final output"
--    m.export_layers = []
-+    exports = []
-     for v in ids[:-1]:
-         assert visits[:v].count(visits[v]) == 0 or visits[v - 1] == visits[v] - 1, \
-             "Inkling2 drafter: a tap at the start of a repeated pass is not implemented"
--        m.export_layers.append((visits[v - 1], visits[:v - 1].count(visits[v - 1])))
--    return m
-+        exports.append((visits[v - 1], visits[:v - 1].count(visits[v - 1])))
-+    return exports
- 
- 
- class Inkling2DraftModel(Model):
+@@ -352,9 +352,14 @@ class DFlash2Model(Model):
+         # logits before the selector's correction, or on the corrected score after it. The walk is an argmax and the
+         # softcap monotonic, so "after_correction" walks uncapped logits and caps only the exported confidence (if
+         # cap > 0). In "after_correction" or when cap > 0, a self-capping head (Inkling2) hands over raw logits so
+-        # they are capped at most once by the drafter's rule; in "before_correction" with cap == 0, the head's own
+-        # output is used as is
+-        raw = after or cap > 0.0
++        # they are capped at most once by the drafter's rule. A target head with a non-unit pre_scale (Muse-Glimmer:
++        # output_multiplier=0.196116, softcap=20.0) also hands over raw unscaled logits so the target's output scale
++        # doesn't shrink the drafter's unary scores relative to the selector's pairwise codebook; in
++        # "before_correction" with cap == 0 and unit pre_scale, the head's own output is used as is
++        head_scales = (getattr(target.config, "output_multiplier", None) or 1.0) != 1.0
++        if not target.loaded_tp and target.logit_layer_idx is not None:
++            head_scales = head_scales or (getattr(target.modules[target.logit_layer_idx], "pre_scale", None) or 1.0) != 1.0
++        raw = after or cap > 0.0 or head_scales
+         topk_cap = 0.0 if after else cap
+         head_params = {"head_raw_logits": True} if raw else {}
+         # The head's padding rows are not tokens (Inkling2 pads 200058 ids to 201024)
 diff --git a/exllamav3/exllamav3_ext/libtorch/mlp.cpp b/exllamav3/exllamav3_ext/libtorch/mlp.cpp
-index 9ec9215a..f5818762 100644
+index a049618e..06c2ff70 100644
 --- a/exllamav3/exllamav3_ext/libtorch/mlp.cpp
 +++ b/exllamav3/exllamav3_ext/libtorch/mlp.cpp
-@@ -19,9 +19,9 @@ void BC_GatedMLP::run_bszN_gr
-     Graph* graph
- )
- {
--    // guh/gu hold 2 slots (gate, up); slicing the static (2, MAX_BSZN, width) buffers along dim 1
--    // would leave dim 0's stride at MAX_BSZN*width instead of num_tokens*width, corrupting the
--    // fused mgemm kernel's raw j*size_m*size_k slot addressing for any num_tokens != MAX_BSZN --
-+    // guh/gu hold 2 slots (gate, up); slicing the static (2, MLP_MAX_ROWS, width) buffers along dim 1
-+    // would leave dim 0's stride at MLP_MAX_ROWS*width instead of num_tokens*width, corrupting the
-+    // fused mgemm kernel's raw j*size_m*size_k slot addressing for any num_tokens != MLP_MAX_ROWS --
-     // use exactly-shaped views instead (a/down_xh have no such issue: their slot dim is size 1,
-     // so slicing the token dim -- the true leading dim there -- stays contiguous)
-     at::Tensor guh_n     = slot_pair_view(guh, num_tokens);
-@@ -91,13 +91,19 @@ void BC_GatedMLP::run_bszN
- )
+@@ -105,15 +105,17 @@ void BC_GatedMLP::run_bszN
  {
      int num_tokens = (int) x.numel() / (int) x.size(-1);
--    TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
-+    TORCH_CHECK(num_tokens >= 1 && num_tokens <= MLP_MAX_ROWS, "run_bszN: bsz out of supported range");
-+    TORCH_CHECK(x.scalar_type() == at::kHalf, "BC_GatedMLP::run_bszN: input must be fp16");
-+    TORCH_CHECK(d.scalar_type() == at::kHalf || d.scalar_type() == at::kFloat,
-+                "BC_GatedMLP::run_bszN: output must be fp16 or fp32");
-+    TORCH_CHECK(d.numel() == (int64_t) num_tokens * down->svh.size(0) && d.is_contiguous(),
-+                "BC_GatedMLP::run_bszN: output must be contiguous (num_tokens, out_features)");
+     TORCH_CHECK(num_tokens >= 1 && num_tokens <= MAX_BSZN, "run_bszN: bsz out of supported range");
++    TORCH_CHECK(d.scalar_type() == at::kHalf || d.scalar_type() == at::kFloat, "run_bszN: output dtype must be fp16 or fp32");
++    int dtypeidx = d.scalar_type() == at::kHalf ? 0 : 1;
      int graphidx = num_tokens - 1;
-+    const int dtypeidx = d.scalar_type() == at::kFloat ? 1 : 0;
  
      c10::cuda::CUDAGuard device_guard(x.device());
      cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
  
--    Graph& g = graph_bszN[graphidx];
-+    Graph& g = graph_bszN[dtypeidx][graphidx];
+     const bool active_lora = use_lora && any_lora();
+-    if (active_lora && !graph_bszN_lora[graphidx])
+-        graph_bszN_lora[graphidx] = std::make_unique<Graph>();
+-    Graph& g = active_lora ? *graph_bszN_lora[graphidx] : graph_bszN[graphidx];
++    if (active_lora && !graph_bszN_lora[dtypeidx][graphidx])
++        graph_bszN_lora[dtypeidx][graphidx] = std::make_unique<Graph>();
++    Graph& g = active_lora ? *graph_bszN_lora[dtypeidx][graphidx] : graph_bszN[dtypeidx][graphidx];
+     // A runtime LoRA attached or detached since capture changes the adapted graph's node list
+     if (active_lora) g.refresh();
  
-     if (g.disabled || (!g.ready && !g.ready_to_record))
-     {
 diff --git a/exllamav3/exllamav3_ext/libtorch/mlp.h b/exllamav3/exllamav3_ext/libtorch/mlp.h
-index 8cb75492..b3a1bbd7 100644
+index d4796fc3..a22bf30f 100644
 --- a/exllamav3/exllamav3_ext/libtorch/mlp.h
 +++ b/exllamav3/exllamav3_ext/libtorch/mlp.h
-@@ -8,10 +8,19 @@ namespace py = pybind11;
- #include "linear.h"
+@@ -10,7 +10,7 @@ namespace py = pybind11;
  #include "../graph.cuh"
  
--// Rows the statics of the one-call decode paths are sized for, on every backend. Must match MAX_BSZN in
+ // Rows the statics of the one-call decode paths are sized for, on every backend. Must match MAX_BSZN in
 -// modules/mlp.py. Which batches take those paths is DECODE_MAX_BSZ (util/backend.py)
-+// Rows the statics of the one-call MoE decode paths (BC_BlockSparseMLP) are sized for, on every backend. Must
-+// match MAX_BSZN in modules/mlp.py. Which batches take the MoE paths is DECODE_MAX_BSZ (util/backend.py); the
-+// dense BC_GatedMLP is sized by MLP_MAX_ROWS below and takes up to _bc_mlp_max_rows rows (modules/mlp.py)
++// modules/mlp.py. MoE paths gate on DECODE_MAX_BSZ (util/backend.py); dense GatedMLP gates on EXL3_BC_MLP_MAX_ROWS.
  #define MAX_BSZN 32
  
-+// Rows (bsz * q_len) the graphed dense BC_GatedMLP takes. modules/mlp.py sends it up to this many
-+// rows on every backend, past DECODE_MAX_BSZ (8 on ROCm): a batched speculative verify is
-+// bsz x (draft + 1) rows, e.g. 4 x 8. Must match MLP_MAX_ROWS in modules/mlp.py, which sizes the
-+// static scratch. Same value as MAX_BSZN today, but separate: it bounds only this class's graphs and scratch
-+#define MLP_MAX_ROWS 32
-+// A fused MoE layer runs its shared experts through their BC_GatedMLP at up to MAX_BSZN rows
-+static_assert(MLP_MAX_ROWS >= MAX_BSZN, "MLP_MAX_ROWS must cover MAX_BSZN");
-+
  // Gate and up projections run as one fused MGEMM when the pointer tables are given, otherwise
- // as two separate GEMV/GEMM calls -- for num_tokens > 1 these go directly through exl3_gemm_gr
- // using this class's OWN scratch (down_xh) rather than gate/up/down's BC_LinearEXL3::run_gr,
-@@ -39,14 +48,17 @@ struct BC_GatedMLP
+@@ -40,10 +40,10 @@ struct BC_GatedMLP
      std::shared_ptr<BC_LinearEXL3> down;
      float act_limit;
  
--    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (num_tokens==1 behaves exactly as
--    // the original dedicated bsz-1 path)
+-    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (LoRA off / none attached);
++    // graph_bszN[dtypeidx][num_tokens - 1] covers fp16 (0) / fp32 (1) output for num_tokens 1..MAX_BSZN;
+     // graph_bszN_lora holds the adapted graphs lazily so toggling use_lora never invalidates either
 -    Graph graph_bszN[MAX_BSZN];
-+    // graph_bszN[fp32 output][num_tokens - 1] covers num_tokens 1..MLP_MAX_ROWS (num_tokens==1 behaves
-+    // exactly as the original dedicated bsz-1 path). The output dtype is part of the key: the down
-+    // projection's epilogue (fp16 or fp32 stores) is baked into the captured kernel, and replaying a
-+    // graph captured for the other dtype with only the output pointer patched would write the wrong
-+    // element size into d
-+    Graph graph_bszN[2][MLP_MAX_ROWS];
+-    std::unique_ptr<Graph> graph_bszN_lora[MAX_BSZN];
++    Graph graph_bszN[2][MAX_BSZN];
++    std::unique_ptr<Graph> graph_bszN_lora[2][MAX_BSZN];
  
-     // guh/gu hold TWO slots (gate, up) side by side; the fused mgemm kernel addresses slot j at
-     // raw offset j*size_m*size_k from the base pointer, which only lines up with a slice of the
--    // (2, MAX_BSZN, width) static buffer when num_tokens == MAX_BSZN (slicing dim 1 leaves dim
--    // 0's stride at MAX_BSZN*width, not num_tokens*width, corrupting the slot-1 address for any
-+    // (2, MLP_MAX_ROWS, width) static buffer when num_tokens == MLP_MAX_ROWS (slicing dim 1 leaves
-+    // dim 0's stride at MLP_MAX_ROWS*width, not num_tokens*width, corrupting the slot-1 address for any
-     // other num_tokens). Reshaping the static's leading 2*num_tokens*width elements instead gives
-     // the exact (2, num_tokens, width) layout without a per-layer allocation (the statics are
-     // shared by every layer on the device, these buffers are only live within one replay)
-@@ -95,8 +107,11 @@ struct BC_GatedMLP
-         act_limit           (_act_limit)
+     bool any_lora() const
      {
-         TORCH_CHECK(gu_ptrs_trellis.has_value() || (gate && up), "BC_GatedMLP: need fused mgemm tensors or gate/up handles");
--        TORCH_CHECK(guh.is_contiguous() && gu.is_contiguous() && guh.size(1) == MAX_BSZN && gu.size(1) == MAX_BSZN,
--                    "BC_GatedMLP: guh/gu must be contiguous (2, MAX_BSZN, width) statics");
-+        TORCH_CHECK(guh.dim() == 3 && gu.dim() == 3 && guh.size(0) == 2 && gu.size(0) == 2 &&
-+                    guh.size(1) >= MLP_MAX_ROWS && gu.size(1) >= MLP_MAX_ROWS &&
-+                    a.size(1) >= MLP_MAX_ROWS && down_xh.size(1) >= MLP_MAX_ROWS &&
-+                    guh.is_contiguous() && gu.is_contiguous(),
-+                    "BC_GatedMLP: scratch must be contiguous (2, MLP_MAX_ROWS, width) / (1, MLP_MAX_ROWS, width)");
-     }
- 
-     void run_bszN_gr
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
-index c8c9544b..e0e94e42 100644
+index 3d05d9e9..9079d85d 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
 +++ b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
-@@ -226,9 +226,9 @@ int exl3_gemm_gr
+@@ -231,9 +231,9 @@ int exl3_gemm_gr
      }
  
  #if defined(USE_ROCM)
@@ -357,7 +141,7 @@ index c8c9544b..e0e94e42 100644
          && (!half_k || exl3_rocm_half_gemv_enabled()))
      {
          if (exl3_gemv_multirow_try_launch
-@@ -727,8 +727,8 @@ int exl3_mgemm_gr
+@@ -735,8 +735,8 @@ int exl3_mgemm_gr
  
  #if defined(USE_ROCM)
      // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_mgemv_rdna.cu)
@@ -369,7 +153,7 @@ index c8c9544b..e0e94e42 100644
      {
          if (exl3_mgemv_multirow_try_launch
 diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
-index 6d37f060..72bfb417 100644
+index 1caf94f6..9fa5412a 100644
 --- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
 +++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
 @@ -68,13 +68,15 @@
@@ -766,7 +550,7 @@ index 6d37f060..72bfb417 100644
  template <int bits, bool c_fp32, int cb, int WARPS_PER_BLOCK, int M>
  static __global__
  __launch_bounds__(WARPS_PER_BLOCK * 32)
-@@ -1186,6 +1533,44 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
+@@ -1186,6 +1533,47 @@ static inline int exl3_gemv_mr_warps(int size_k, int n_tiles, int bszm)
          case EXL3_HALF_BITS(3): LAUNCH_MR_CB(EXL3_HALF_BITS(3), 2, kernel_name, __VA_ARGS__); break; \
      }
  
@@ -806,25 +590,28 @@ index 6d37f060..72bfb417 100644
 +        case 6: LAUNCH_WMMA_K(kernel, 6, __VA_ARGS__) break; \
 +        case 7: LAUNCH_WMMA_K(kernel, 7, __VA_ARGS__) break; \
 +        case 8: LAUNCH_WMMA_K(kernel, 8, __VA_ARGS__) break; \
++        case EXL3_HALF_BITS(1): LAUNCH_WMMA_CB(kernel, EXL3_HALF_BITS(1), 2, __VA_ARGS__) break; \
++        case EXL3_HALF_BITS(2): LAUNCH_WMMA_CB(kernel, EXL3_HALF_BITS(2), 2, __VA_ARGS__) break; \
++        case EXL3_HALF_BITS(3): LAUNCH_WMMA_CB(kernel, EXL3_HALF_BITS(3), 2, __VA_ARGS__) break; \
 +    }
 +
  bool exl3_gemv_multirow_try_launch
  (
      const half* A_ptr,
-@@ -1207,6 +1592,7 @@ bool exl3_gemv_multirow_try_launch
+@@ -1207,6 +1595,7 @@ bool exl3_gemv_multirow_try_launch
  {
      if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
      if (!exl3_gemv_mr_k_ok(K, cb)) return false;
-+    if (size_m > 8 && (!exl3_gemv_wmma_enabled(device) || K < 1 || K > 8)) return false;
++    if (size_m > 8 && !exl3_gemv_wmma_enabled(device)) return false;
      if (size_k % 128 || size_n % 128) return false;
      if (!suh_ptr || !A_had_ptr || !svh_ptr) return false;
      if (size_n / 128 > EXL3_MGEMV_SEG_COUNTERS) return false;
-@@ -1235,6 +1621,19 @@ bool exl3_gemv_multirow_try_launch
+@@ -1235,6 +1624,19 @@ bool exl3_gemv_multirow_try_launch
          }
      }
  
-+    // 2w. gfx12 WMMA GEMV (see exl3_gemv_wmma_dot_single), integer bitrates
-+    if (exl3_gemv_wmma_enabled(device) && K >= 1 && K <= 8 && size_m >= 2)
++    // 2w. gfx12 WMMA GEMV (see exl3_gemv_wmma_dot_single), integer and half-integer bitrates
++    if (exl3_gemv_wmma_enabled(device) && size_m >= 2)
 +    {
 +        const int n_tiles = size_n / 16;
 +        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
@@ -839,11 +626,11 @@ index 6d37f060..72bfb417 100644
      // 2. GEMV, M rows per warp, fused output epilogue
      {
          const int n_tiles = size_n / 16;
-@@ -1283,9 +1682,11 @@ bool exl3_mgemv_multirow_try_launch
+@@ -1283,9 +1685,11 @@ bool exl3_mgemv_multirow_try_launch
  {
      if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
      if (!exl3_gemv_mr_k_ok(K, cb)) return false;
-+    if (size_m > 8 && (!exl3_gemv_wmma_enabled(device) || K < 1 || K > 8)) return false;
++    if (size_m > 8 && !exl3_gemv_wmma_enabled(device)) return false;
      if (size_k % 128 || size_n % 128) return false;
      // Weighted calls (MoE down) at m == 1 with the mgemv epilogue; see the header
      const bool weighted = weights_ptr != nullptr;
@@ -851,12 +638,12 @@ index 6d37f060..72bfb417 100644
      if (weighted && (size_m != 1 || !exl3_gemv_mr_weighted_enabled())) return false;
      if (weighted)
      {
-@@ -1330,6 +1731,21 @@ bool exl3_mgemv_multirow_try_launch
+@@ -1330,6 +1734,21 @@ bool exl3_mgemv_multirow_try_launch
          }
      }
  
-+    // 2w. gfx12 WMMA GEMV, unweighted single-token calls at integer bitrates (including sliced QKV / GDN QKVZ)
-+    if (exl3_gemv_wmma_enabled(device) && !weighted && num_tokens == 1 && K >= 1 && K <= 8 && size_m >= 2)
++    // 2w. gfx12 WMMA GEMV, unweighted single-token calls at integer and half-integer bitrates (including sliced QKV / GDN QKVZ)
++    if (exl3_gemv_wmma_enabled(device) && !weighted && num_tokens == 1 && size_m >= 2)
 +    {
 +        const int n_tiles = size_n / 16;
 +        const int warps = exl3_gemv_mr_warps(size_k, n_tiles, bszm);
@@ -873,7 +660,7 @@ index 6d37f060..72bfb417 100644
      // 2. GEMV
      {
          const int n_tiles = size_n / 16;
-@@ -1474,6 +1890,12 @@ bool exl3_mgemv_multirow_conv1d_try_launch
+@@ -1474,6 +1893,12 @@ bool exl3_mgemv_multirow_conv1d_try_launch
      return true;
  }
  
@@ -908,73 +695,40 @@ index 2b126654..d79289ef 100644
  // takes; 1 switches the path off. Re-read per call.
  int exl3_gemv_max_m();
  
-diff --git a/exllamav3/modules/arch_specific/dflash.py b/exllamav3/modules/arch_specific/dflash.py
-index 231e7925..9253ac88 100644
---- a/exllamav3/modules/arch_specific/dflash.py
-+++ b/exllamav3/modules/arch_specific/dflash.py
-@@ -12,6 +12,9 @@ class DFlashInputLayer(Module):
- 
-     # Class-level so it also exists on instances built without __init__ (tests)
-     mask_embedding = None
-+    # Leading modules of the target that make its input embedding: the table, plus the embedding norm on
-+    # targets that normalize it (Inkling2; set by the drafter's attach_to)
-+    embed_modules = 1
- 
-     def __init__(
-         self,
-@@ -119,8 +122,14 @@ class DFlashInputLayer(Module):
-         noise_mask = torch.full((bsz, self.native_draft_len - 1), self.mask_token_id, dtype = torch.long)
-         x = torch.cat((x, noise_mask), dim = -1)
-         attached = self.attached_model()
--        if not attached.loaded_tp:
-+        if not attached.loaded_tp and self.embed_modules == 1:
-             x = attached.modules[0].forward(x, params)
-+        elif not attached.loaded_tp:
-+            # Table and norm may sit on different devices (autosplit); each takes its input over, with params of
-+            # its own, as the target's forward and the Inkling2 drafter's input do
-+            p = {}
-+            for m in attached.modules[:self.embed_modules]:
-+                x = m.forward(m.prepare_for_device(x, p), p)
-         else:
-             emb_mod = attached.tp_output_rank_modules()[0]
-             x = emb_mod.forward(emb_mod.prepare_for_device(x, params), params)
 diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
-index ae5a5069..1be058a4 100644
+index 18638a9c..f04964e5 100644
 --- a/exllamav3/modules/attention_fn/bc_attn.py
 +++ b/exllamav3/modules/attention_fn/bc_attn.py
-@@ -373,7 +373,9 @@ class BCAttn:
-             _HAS_GATHER,
-             combine_subtiles,
-             decode_row_layout,
--            _paged_attn_decode_split_kernel,
-+            decode_launch_overrides,
-+            decode_split_target,
-+            decode_split_kernel_for,
-             _paged_attn_decode_combine_kernel,
-             _paged_attn_decode_split_kernel_pq,
-             _paged_attn_decode_combine_kernel_pq,
-@@ -387,13 +389,19 @@ class BCAttn:
-         qh, kvh = self.num_q_heads, self.num_kv_heads
-         group_size = qh // kvh
+@@ -460,13 +460,17 @@ class BCAttn:
  
-+        # Per backend / architecture defaults (util/backend.py), each overridable by EXL3_DEC_* (shared with
-+        # the eager launch, so a fallback keeps the tuning)
-         block_n, split_warps, split_stages = attn_decode_config(dev, hd_pad)
+     def _dense_geometry(self, bsz: int, q_len: int):
+         import triton
+-        from .triton_paged import decode_row_layout
++        from .triton_paged import decode_row_layout, decode_launch_overrides, decode_split_target
+         hd_pad = triton.next_power_of_2(self.head_dim)
+         kvh = self.num_kv_heads
+         block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
 +        env_warps, env_stages, env_block_n = decode_launch_overrides()
 +        block_n = env_block_n or block_n
 +        split_warps = split_warps if env_warps is None else env_warps
 +        split_stages = split_stages if env_stages is None else env_stages
-         block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
+         block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
          programs = bsz * kvh * h_blocks
- 
-         # The live split count and split length are runtime kernel arguments derived from the
-         # block-table bound per call (patched into the graph); the grid is sized to the cap
--        target = 2 * _get_sm_count(dev)
-+        target = decode_split_target(_get_sm_count(dev), q_len)
+-        target = 2 * _get_sm_count(self.device)
++        target = decode_split_target(_get_sm_count(self.device), q_len)
          splits_cap = max(1, min(target // programs, 128))
-         window_left, window_right = _normalize_window(self.window_size)
+         return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap
  
-@@ -420,7 +428,8 @@ class BCAttn:
+@@ -505,7 +509,7 @@ class BCAttn:
+             _HAS_GATHER,
+             combine_subtiles,
+             decode_row_layout,
+-            _paged_attn_decode_split_kernel,
++            decode_split_kernel_for,
+             _paged_attn_decode_combine_kernel,
+             _paged_attn_decode_split_kernel_pq,
+             _paged_attn_decode_combine_kernel_pq,
+@@ -544,7 +548,8 @@ class BCAttn:
              SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
              BLOCK_ROWS = block_rows, BLOCK_N = block_n,
          )
@@ -984,7 +738,7 @@ index ae5a5069..1be058a4 100644
          if self.per_query:
              # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
              rb = self.module.rel_bias
-@@ -441,8 +450,15 @@ class BCAttn:
+@@ -565,8 +570,15 @@ class BCAttn:
                  SINK_ROWS = True, REL_EXTENT = rb.extent,
                  D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
              )
@@ -1353,264 +1107,122 @@ index 2fe34e68..ea3c713b 100644
          args, num_splits, partial_o, partial_ml = prepare(block_n)
  
          if k is not None and kv_append_len:
-diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
-index e96b41a7..8ee0305b 100644
---- a/exllamav3/modules/block_sparse_mlp.py
-+++ b/exllamav3/modules/block_sparse_mlp.py
-@@ -11,7 +11,7 @@ from .multilinear import MultiLinear
- from ..ext import exllamav3_ext as ext
- from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
- from dataclasses import dataclass
--from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
-+from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN, _fusable
- from .rmsnorm import RMSNorm
- from .layernorm import LayerNorm
- from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
-@@ -664,6 +664,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
-                 and self.shared_experts_post_norm is None   # TODO: embed post_norm in BC
-                 and not self.alt_residual_channel  # TODO: allow residual channel switching in BC (Gemma4)
-                 and self.latent_in is None  # the graph would merge the shared output at the latent width
-+                # BC_GatedMLP writes the shared output at the hidden width: no padded down projection
-+                and all(d.out_features == self.hidden_size for d in self.shared_experts.downs)
-             ):
-                 self.bc_sh_exp = True
-                 sh_exp_bc = self.shared_experts.bc
-@@ -1159,12 +1161,21 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
-         # Shape of the routed sum: the experts' width is the latent width in a latent MoE
-         eshape = x.shape[:-1] + (self.expert_size,)
- 
-+        # The fused decode paths run the shared experts (and gate) inside BC_BlockSparseMLP, skipping their
-+        # Linear.forward: LoRA and per-projection controls on them need the unfused path (see mlp._fusable)
-+        shared_fusable = not getattr(self, "bc_sh_exp", False) or (
-+            self.shared_experts is None or (
-+                getattr(self.shared_experts, "is_fusable", lambda _p: True)(params) and
-+                (self.shared_gate is None or _fusable(params, (self.shared_gate,)))
-+            )
-+        )
-+
-         # Decode-sized step of a plain quantized layer: router and fused decode kernels as one call
-         if bsz <= self._bszn_max() and self.bc_routable is not False:
-             if self.bc_routable is None:
-                 self.bc_routable = self._bc_route_arm()
-             if (
--                self.bc_routable and not self.cpu_offload and self.cpu_split_first is None and
-+                self.bc_routable and shared_fusable and not self.cpu_offload and self.cpu_split_first is None and
-                 not (params.get("activate_all_experts") or params.get("autosplit_measure") or
-                      params.get("tp_warmup") or "capture_sens" in params)
-             ):
-@@ -1183,7 +1194,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
-         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
-         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
-         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
--        bszn_eligible = self.bc is not None and bsz <= self._bszn_max()
-+        bszn_eligible = self.bc is not None and bsz <= self._bszn_max() and shared_fusable
- 
-         # Routing
-         if self.router_pre_norm:
-@@ -1286,7 +1297,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
- 
-         # Torch/C++/fused path
-         elif (
--            (bsz >= self.f_threshold and not bszn_eligible) or not self.is_quantized or
-+            not bszn_eligible or not self.is_quantized or
-             self.config.infer_params.no_reconstruct or
-             not (self.support_quant_paths or bszn_eligible)
-         ):
 diff --git a/exllamav3/modules/linear.py b/exllamav3/modules/linear.py
-index d161d744..b7d4daf8 100644
+index 185fe55f..5ce1d6d8 100644
 --- a/exllamav3/modules/linear.py
 +++ b/exllamav3/modules/linear.py
-@@ -830,7 +830,8 @@ class Linear(Module):
+@@ -934,12 +934,13 @@ class Linear(Module):
+         if lora_input is not None:
+             self.apply_lora(lora_input, x)
  
-         if self.pre_scale != 1.0:
+-        if self.pre_scale != 1.0:
++        # head_raw_logits: a drafter that applies its own scale/softcap rule to the head's output (DFlash2)
++        raw_logits = bool(params and params.get("head_raw_logits"))
++        if self.pre_scale != 1.0 and not raw_logits:
              x *= self.pre_scale
--        if self.softcap != 0.0:
-+        # (head_raw_logits: a drafter that applies its own softcap rule to the head's output, DFlash2)
-+        if self.softcap != 0.0 and not (params and params.get("head_raw_logits")):
+-        # head_raw_logits: a drafter that applies its own softcap rule to the head's output (DFlash2)
+-        if self.softcap != 0.0 and not (params and params.get("head_raw_logits")):
++        if self.softcap != 0.0 and not raw_logits:
              ext.softcap(x, x, self.softcap)
-         if self.post_scale != 1.0:
+-        if self.post_scale != 1.0:
++        if self.post_scale != 1.0 and not raw_logits:
              x *= self.post_scale
+         return x
+ 
 diff --git a/exllamav3/modules/mlp.py b/exllamav3/modules/mlp.py
-index bdfeee76..5516de92 100644
+index dd272bb3..c4bf5f43 100644
 --- a/exllamav3/modules/mlp.py
 +++ b/exllamav3/modules/mlp.py
-@@ -12,8 +12,8 @@ from ..constants import MAX_MLP_INTERMEDIATE
+@@ -13,7 +13,6 @@ from ..constants import MAX_MLP_INTERMEDIATE
  from ..model.model_tp_alloc import TPAllocation
  from .multilinear import MultiLinear
  from .quant.exl3 import LinearEXL3
 -from ..util.backend import DECODE_MAX_BSZ
  from ..util.tensor import g_tensor_cache
-+import os
  
  _FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
- 
-@@ -21,11 +21,50 @@ _FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
- # scratch in MLP / GatedMLP on large chunks; 0 disables
+@@ -23,9 +22,14 @@ _FUSED_INT8_ACT_IDS = {"silu": 0, "gelu": 1, "relu2": 2}
  _mlp_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
  
--# Rows the statics of the one-call decode paths are sized for (BC_GatedMLP, BC_BlockSparseMLP). Has to match
+ # Rows the statics of the one-call decode paths are sized for (BC_GatedMLP, BC_BlockSparseMLP). Has to match
 -# MAX_BSZN in exllamav3_ext/libtorch/mlp.h on every backend. Which batches take those paths is a separate,
 -# per-backend choice: DECODE_MAX_BSZ
-+# Rows the statics of the one-call MoE decode paths (BC_BlockSparseMLP) are sized for. Has to match MAX_BSZN in
-+# exllamav3_ext/libtorch/mlp.h on every backend. Which batches take the MoE paths is a separate, per-backend
-+# choice: DECODE_MAX_BSZ (util/backend.py). The dense BC_GatedMLP uses MLP_MAX_ROWS and _bc_mlp_max_rows below
++# MAX_BSZN in exllamav3_ext/libtorch/mlp.h on every backend.
  MAX_BSZN = 32
- 
-+# Rows (bsz * q_len) the graphed GatedMLP path (BC_GatedMLP.run_bszN) takes on every backend, past
-+# DECODE_MAX_BSZ (8 on ROCm); sizes its static scratch. Must match MLP_MAX_ROWS in
-+# exllamav3_ext/libtorch/mlp.h. A batched speculative verify is
-+# bsz x (draft + 1) rows (4 x 8 = 32); above the limit the eager path runs.
-+# EXL3_BC_MLP_MAX_ROWS lowers the limit (8 is upstream's ROCm behaviour)
-+MLP_MAX_ROWS = 32
 +_raw = os.environ.get("EXL3_BC_MLP_MAX_ROWS", "").strip()
-+_bc_mlp_max_rows = max(1, min(int(_raw), MLP_MAX_ROWS)) if _raw else MLP_MAX_ROWS
++_bc_mlp_max_rows = max(1, min(int(_raw), MAX_BSZN)) if _raw else MAX_BSZN
 +del _raw
 +
-+# Forward controls that Linear.forward / LinearEXL3.forward act on per projection (H capture, output
-+# sensitivity capture, projection overrides, forced reconstruction); the fused paths (BC graphs, fused
-+# gate+up mgemm) call the kernels directly and would silently skip them
++# Forward controls acted on by Linear.forward that fused BC_GatedMLP would skip
 +_PER_PROJECTION_PARAMS = ("capture", "capture_sens", "quant_preserve", "ovr", "reconstruct")
-+
-+
-+def _plain_linear(linear, trim_ok: bool = False) -> bool:
-+    """True when Linear.forward adds nothing around the quantized matmul: no LoRA adapter, no
-+    output scales or softcap, and (unless the fused path does its own exact-width copy, trim_ok) no
-+    padded-output trim. LoRA can be attached after load, so this is checked per forward."""
-+    return (
-+        not linear.lora_a_tensors and
-+        linear.pre_scale == 1.0 and linear.post_scale == 1.0 and linear.softcap == 0.0 and
-+        (trim_ok or not (linear.trim_padded_out and linear.out_features != linear.out_features_unpadded))
-+    )
-+
-+
-+def _fusable(params: dict, linears, trim_ok: bool = False) -> bool:
-+    """May the projections run through a fused path (BC graph or fused gate+up mgemm)? Runs on every
-+    MLP forward, so plain loops rather than any()/all() over generators"""
-+    if params:
-+        for k in _PER_PROJECTION_PARAMS:
-+            if k in params:
-+                return False
-+    for l in linears:
-+        if not _plain_linear(l, trim_ok):
-+            return False
-+    return True
-+
+ 
  
  def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float, act_limit2: float = 0.0):
-     """
-@@ -415,9 +454,12 @@ class MLP(Module):
-         # Fused C++ path for single-token decode, replayed through an internal CUDA graph from
-         # the third invocation on
+@@ -492,11 +496,14 @@ class MLP(Module):
+             self._lora_refresh()
          bsz, q_len, _ = x.shape
-+        # The single captured graph bakes in the output dtype, so only the module's own dtype takes it
+         use_lora = params.get("use_lora", True)
++        out_dt = out_dtype or self.out_dtype
          if (
              self.bc is not None and bsz == 1 and q_len == 1 and
--            x.dtype == torch.float16 and x.is_contiguous()
-+            x.dtype == torch.float16 and x.is_contiguous() and
-+            (out_dtype is None or out_dtype == self.out_dtype) and
-+            _fusable(params, (self.ups[0], self.downs[0]), trim_ok = True)   # BC_MLP stages padded dims itself
+-            x.dtype == torch.float16 and x.is_contiguous() and (self._lora_bc or not use_lora)
++            x.dtype == torch.float16 and x.is_contiguous() and (self._lora_bc or not use_lora) and
++            out_dt == self.out_dtype and
++            not any(k in params for k in _PER_PROJECTION_PARAMS)
          ):
-             d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
-             self.bc.run_bsz1(x, d)
-@@ -835,10 +877,10 @@ class GatedMLP(Module):
-             if mgu is not None or can_separate:
-                 out_f = mgu.out_features if mgu is not None else g0.out_features
-                 self.bsz1_pa_args = [
--                    (device, (2, MAX_BSZN, self.hidden_size), self.interm_dtype, "gu"),
--                    (device, (2, MAX_BSZN, out_f), self.interm_dtype, "a1"),
--                    (device, (1, MAX_BSZN, out_f), torch.half, "a2"),
--                    (device, (1, MAX_BSZN, out_f), torch.half, "down_xh"),
-+                    (device, (2, MLP_MAX_ROWS, self.hidden_size), self.interm_dtype, "gu"),
-+                    (device, (2, MLP_MAX_ROWS, out_f), self.interm_dtype, "a1"),
-+                    (device, (1, MLP_MAX_ROWS, out_f), torch.half, "a2"),
-+                    (device, (1, MLP_MAX_ROWS, out_f), torch.half, "down_xh"),
-                 ]
-                 self.bc = ext.BC_GatedMLP(
-                     *(g_tensor_cache.get(*arg) for arg in self.bsz1_pa_args),
-@@ -889,6 +931,12 @@ class GatedMLP(Module):
-         self.load_local(self.device, 0)
- 
- 
-+    def is_fusable(self, params: dict) -> bool:
-+        """May every slice run through a fused path (see _fusable)? For callers that embed this
-+        module's BC graph, e.g. BlockSparseMLP's fused shared experts"""
-+        return all(_fusable(params, (self.gates[s], self.ups[s], self.downs[s])) for s in range(self.num_slices))
-+
-+
-     @override
-     def forward(
-         self,
-@@ -944,12 +992,23 @@ class GatedMLP(Module):
+-            d = torch.empty((bsz, q_len, self.out_size), dtype = out_dtype or self.out_dtype, device = x.device)
++            d = torch.empty((bsz, q_len, self.out_size), dtype = out_dt, device = x.device)
+             self.bc.run_bsz1(x, d, use_lora)
+             if self.tp_reduce:
+                 self.tp_collect(params["backend"], d)
+@@ -1045,12 +1052,20 @@ class GatedMLP(Module):
  
          for s in r:
  
--            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ:
-+            # LoRA, per-projection forward controls and output post-processing need each
-+            # projection's own Linear.forward: neither fused path (BC graph, fused gate+up
-+            # mgemm) runs them, so such forwards take the unfused path below
-+            fusable = _fusable(params, (self.gates[s], self.ups[s], self.downs[s]))
-+
-+            # run_bszN writes fp16 or fp32 only; other output dtypes run eagerly and cast in to2()
+-            if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ and (self._lora_bc or not use_lora):
+-                d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
++            out_dt = out_dtype or self.out_dtype
++            per_proj = any(k in params for k in _PER_PROJECTION_PARAMS)
 +            if (
-+                self.bc is not None and fusable and bsz * q_len <= _bc_mlp_max_rows and
-+                x.dtype == torch.float16 and x.is_contiguous() and
-+                self.downs[s].out_features == dim and
-+                (out_dtype or self.out_dtype or x.dtype) in (torch.half, torch.float)
++                self.bc is not None
++                and bsz * q_len <= _bc_mlp_max_rows
++                and (self._lora_bc or not use_lora)
++                and out_dt in (torch.half, torch.float)
++                and not per_proj
 +            ):
-                 d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
++                d = torch.empty_like(x, dtype = out_dt)
                  xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
-                 self.bc.run_bszN(xv, d.view(xv.shape))
+                 self.bc.run_bszN(xv, d.view(xv.shape), use_lora)
  
 -            elif self.multi_gu[s] is None or bsz * q_len > 32:
-+            elif self.multi_gu[s] is None or bsz * q_len > 32 or not fusable:
++            elif self.multi_gu[s] is None or bsz * q_len > 32 or per_proj:
                  g = self.gates[s].forward(x, params)
                  u = self.ups[s].forward(x, params)
                  if "capture_sens" in params:
 diff --git a/exllamav3/modules/sparse_head.py b/exllamav3/modules/sparse_head.py
-index 39645036..fd868d7c 100644
+index 1db5595a..419178cb 100644
 --- a/exllamav3/modules/sparse_head.py
 +++ b/exllamav3/modules/sparse_head.py
-@@ -525,12 +525,12 @@ class SparseHead:
-         return logits
+@@ -534,10 +534,12 @@ class SparseHead:
  
- 
--    def _transform(self, v: torch.Tensor) -> torch.Tensor:
-+    def _transform(self, v: torch.Tensor, head_softcap: bool = True) -> torch.Tensor:
+     def _transform(self, v: torch.Tensor, head_softcap: bool = True) -> torch.Tensor:
          """The Linear's output transforms (scales, softcap), all monotone: applied to scores, never needed for ranks"""
++        if not head_softcap:
++            return v
          lin = self.linear
          if lin.pre_scale != 1.0:
              v = v * lin.pre_scale
--        if lin.softcap != 0.0:
-+        if lin.softcap != 0.0 and head_softcap:
+-        if lin.softcap != 0.0 and head_softcap:
++        if lin.softcap != 0.0:
              v = torch.tanh(v / lin.softcap) * lin.softcap
          if lin.post_scale != 1.0:
              v = v * lin.post_scale
-@@ -592,13 +592,16 @@ class SparseHead:
-         )
- 
- 
--    def topk(self, x: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
-+    def topk(
-+        self, x: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0, head_softcap: bool = True
-+    ) -> tuple[torch.Tensor, torch.Tensor]:
-         """
-         Top-k (scores, vocabulary ids) per position over the subset, scores scaled and softcapped the way the
--        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly
-+        DFlash2 selector's walk_block prepares them, so they feed walk_candidates directly. head_softcap = False
-+        leaves out the head's own softcap (the drafter then applies its own rule, or none)
-         """
-         shape = x.shape[:-1]
--        logits = self._transform(self._logits(x.reshape(-1, x.shape[-1]))) * scale
-+        logits = self._transform(self._logits(x.reshape(-1, x.shape[-1])), head_softcap) * scale
-         if softcap > 0.0:
-             logits = torch.tanh(logits / softcap) * softcap
-         unary, idx = torch.topk(logits, min(k, logits.shape[-1]), dim = -1, sorted = False)
 diff --git a/test_gemv32.py b/test_gemv32.py
 new file mode 100644
-index 00000000..8074f115
+index 00000000..6c6606c5
 --- /dev/null
 +++ b/test_gemv32.py
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,264 @@
 +"""GPU test: gfx12 WMMA multi-row GEMV at rows 2..32 against reconstruct + hgemm.
 +
 +Loads the model and runs GPU kernels, so run it with nothing else on the GPU. Run it with this checkout's
@@ -1641,6 +1253,8 @@ index 00000000..8074f115
 +
 +os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
 +os.environ["EXL3_GEMV_MAX_M"] = "32"
++# Keep reconstruct_hgemm on the FP16 reference path rather than INT8 WMMA prefill
++os.environ["EXL3_INT8_PREFILL"] = "0"
 +
 +import torch
 +from exllamav3 import Config, Model
@@ -2098,239 +1712,51 @@ index a10e92a6..ab7c0510 100644
 +    for num_splits in split_order:
 +        test_decode_layout_vs_prefill(device, head_dim = 256, bits = 4, q_len = 8, group = 16, num_splits = num_splits)
 diff --git a/tests/modules/draft/test_dflash2_looped.py b/tests/modules/draft/test_dflash2_looped.py
-new file mode 100644
-index 00000000..5a80c22c
---- /dev/null
+index 6f407d36..153ec729 100644
+--- a/tests/modules/draft/test_dflash2_looped.py
 +++ b/tests/modules/draft/test_dflash2_looped.py
-@@ -0,0 +1,231 @@
-+"""
-+DFlash2 on a looped target (Inkling 2 Mini): taps counted in layer executions map to the same (layer, instance)
-+exports as the built-in Inkling2 drafter, ending at the final norm; the anchor and mask tokens go through the
-+target's embedding norm; and a drafter trained with the softcap after the selector correction
-+(selector_softcap_mode "after_correction") walks the uncapped logits. A head that caps its own output hands its logits
-+over uncapped, so they're capped once, by the drafter's rule.
-+"""
-+
-+from types import SimpleNamespace
-+
-+import pytest
-+import torch
-+
-+from exllamav3.architecture.dflash2 import DFlash2Model
-+from exllamav3.architecture.inkling2_loop_mtp import inkling2_tap_exports
-+from exllamav3.modules import RMSNorm
-+from exllamav3.modules.arch_specific.dflash import DFlashInputLayer
-+from exllamav3.modules.arch_specific.dflash2 import DFlash2Selector
-+
-+# Inkling 2 Mini: 24 layers, layers 6..17 run three times
-+VISITS = list(range(6)) + list(range(6, 18)) * 3 + list(range(18, 24))
-+
-+
-+def _norm(key):
-+    norm = object.__new__(RMSNorm)
-+    norm.key = key
-+    return norm
-+
-+
-+class _Target:
-+    # (attach_to keeps a weak reference)
-+    def __init__(self, **kw):
-+        self.__dict__.update(kw)
-+
-+
-+def _looped_target():
-+    head = SimpleNamespace(softcap = 30.0, sparse_head = None)
-+    modules = [SimpleNamespace(), _norm("model.llm.embed_norm"), SimpleNamespace(), _norm("model.llm.norm"), head]
-+    config = SimpleNamespace(
-+        vocab_size = 201024, hidden_size = 2304, num_hidden_layers = 24, loop_layer_map = lambda: VISITS)
-+    return _Target(config = config, modules = modules, logit_layer_idx = 4, loaded_tp = False)
-+
-+
-+def _drafter(ids):
-+    model = object.__new__(DFlash2Model)
-+    model.config = SimpleNamespace(vocab_size = 201024, hidden_size = 2304, mask_token_id = 200056,
-+                                   target_layer_ids = ids)
-+    model.draft_verifier_params = {"export_state_layers": set(ids)}
-+    model.input_layer = SimpleNamespace(embed_modules = 1)
-+    return model
+@@ -359,7 +359,8 @@ def test_dense_head_before_correction_caps_once_and_probe_crops_unpadded():
+ 
+ @pytest.mark.nogpu
+ def test_linear_forward_honors_head_raw_logits():
+-    lin = Linear(config = None, key = "unembed", in_features = 4, out_features = 4, pad_to = 1, softcap = 30.0)
++    lin = Linear(config = None, key = "unembed", in_features = 4, out_features = 4, pad_to = 1,
++                 pre_scale = 0.2, softcap = 20.0)
+     lin.inner = SimpleNamespace(forward = lambda x, params, out_dtype: x.clone())
+     x = torch.tensor([[45.0, -45.0, 0.0, 10.0]])
+ 
+@@ -373,9 +374,32 @@ def test_linear_forward_honors_head_raw_logits():
+         raw_out = lin.forward(x, {"head_raw_logits": True})
+         capped_out = lin.forward(x, {})
+ 
+-    assert softcapped_calls == [30.0]
++    assert softcapped_calls == [20.0]
+     torch.testing.assert_close(raw_out, x)
+-    torch.testing.assert_close(capped_out, torch.tanh(x / 30.0) * 30.0)
++    torch.testing.assert_close(capped_out, torch.tanh((x * 0.2) / 20.0) * 20.0)
 +
 +
 +@pytest.mark.nogpu
-+def test_inkling_dflash2_taps_match_the_builtin_drafter():
-+    # Inkling-2-Mini-DFlash2's target_layer_ids, the same as the model's own MTP head
-+    ids = [5, 23, 41, 48]
-+    assert len(VISITS) == 48
-+    assert inkling2_tap_exports(VISITS, ids) == [(4, 0), (10, 1), (16, 2)]
-+
-+    model = _drafter(ids)
-+    target = _looped_target()
-+    model.attach_to(target)
-+
-+    assert model.draft_verifier_params["export_state_layers"] == {(4, 0), (10, 1), (16, 2)}
-+    assert model.draft_verifier_params["export_state_norm_keys"] == {"model.llm.norm"}
-+    assert model.input_layer.embed_modules == 2
-+    assert model.attached_model() is target
-+
-+
-+@pytest.mark.nogpu
-+def test_looped_target_without_an_embedding_norm_is_refused():
-+    target = _looped_target()
-+    target.modules[1] = SimpleNamespace()
-+    with pytest.raises(ValueError, match = "embedding norm"):
-+        _drafter([5, 23, 41, 48]).attach_to(target)
-+
-+
-+@pytest.mark.nogpu
-+def test_plain_target_keeps_layer_indices():
-+    target = _looped_target()
-+    target.config.loop_layer_map = lambda: None
-+    model = _drafter([1, 3])
-+    model.attach_to(target)
-+    assert model.draft_verifier_params == {"export_state_layers": {1, 3}}
-+    assert model.input_layer.embed_modules == 1
-+    with pytest.raises(ValueError, match = "outside the target"):
-+        _drafter([1, 30]).attach_to(target)
-+
-+
-+@pytest.mark.nogpu
-+def test_reattaching_to_a_plain_target_drops_the_loop_settings():
-+    model = _drafter([5, 23])
-+    model.config.target_layer_ids = [5, 23, 41, 48]
-+    model.attach_to(_looped_target())
-+    assert model.input_layer.embed_modules == 2
-+    plain = _looped_target()
-+    plain.config.loop_layer_map = lambda: None
-+    plain.config.num_hidden_layers = 64
-+    model.attach_to(plain)
-+    assert model.draft_verifier_params == {"export_state_layers": {5, 23, 41, 48}}
-+    assert model.input_layer.embed_modules == 1
-+
-+
-+@pytest.mark.nogpu
-+def test_input_layer_runs_the_target_embedding_modules():
-+    moved = []
-+
-+    class Module:
-+        def prepare_for_device(self, x, params):
-+            moved.append(type(self).__name__)
-+            return x
-+
-+    class Scale(Module):
-+        def __init__(self, f):
-+            self.f = f
-+
-+        def forward(self, x, params):
-+            return x * self.f
-+
-+    class Embedding(Module):
-+        def forward(self, ids, params):
-+            return ids.unsqueeze(-1).float()
-+
-+    target = SimpleNamespace(loaded_tp = False, modules = [Embedding(), Scale(10.0), Scale(100.0)])
-+    layer = object.__new__(DFlashInputLayer)
-+    layer.native_draft_len = 2
-+    layer.mask_token_id = 9
-+    layer.input_embedding_scale = 1.0
-+    layer.attached_model = lambda: target
-+
-+    assert DFlashInputLayer.forward(layer, torch.tensor([[3]]), {}).tolist() == [[[3.0], [9.0]]]
-+    assert moved == []
-+    # With the embedding norm, each module takes its input over to its own device
-+    layer.embed_modules = 2
-+    assert DFlashInputLayer.forward(layer, torch.tensor([[3]]), {}).tolist() == [[[30.0], [90.0]]]
-+    assert moved == ["Embedding", "Scale"]
-+
-+
-+class _Projection:
-+    def forward(self, hidden, params):
-+        return torch.ones((*hidden.shape[:-1], 1), device = hidden.device)
-+
-+
-+def _selector():
-+    selector = object.__new__(DFlash2Selector)
-+    selector.top_k = 2
-+    selector.hidden_proj = _Projection()
-+    # Following token 0, the correction favours token 2 by 3.0; following token 1 or 2, nothing
-+    selector.pred_codebook = torch.tensor([[1.0], [0.0], [0.0], [0.0]])
-+    selector.succ_codebook = torch.tensor([[0.0], [0.0], [3.0], [0.0]])
-+    return selector
-+
-+
-+@pytest.mark.nogpu
-+def test_softcap_after_the_correction_changes_the_path():
-+    # Uncapped (after the correction): 7.0 vs 3.5 + 3.0, token 1. Capped before it: ~2.0 vs ~1.88 + 3.0, token 2
-+    selector = _selector()
-+    raw = torch.tensor([[[0.0, 7.0, 3.5, -9.0]]])
-+    hidden, anchor = torch.zeros(1, 1, 4), torch.tensor([0])
-+    after, _ = selector.walk_block(hidden, raw, anchor)
-+    before, _ = selector.walk_block(hidden, raw, anchor, softcap = 2.0)
-+    assert after.tolist() == [[0, 1]]
-+    assert before.tolist() == [[0, 2]]
-+
-+
-+class _CappingHead:
-+    # Caps its own output unless asked for raw logits, as Linear does with head_raw_logits
-+    softcap = 30.0
-+    sparse_head = None
-+
-+    def prepare_for_device(self, state, params):
-+        return state
-+
-+    def forward(self, state, params):
-+        self.params = params
-+        raw = torch.full((1, 3, 8), 45.0)
-+        return raw if params.get("head_raw_logits") else torch.tanh(raw / 30.0) * 30.0
-+
-+
-+class _RecordingSelector:
-+    device = torch.device("cpu")
-+
-+    def walk_block(self, hidden, logits, anchor, return_confidence = False, **kwargs):
-+        self.logits, self.kwargs = logits, kwargs
-+        return torch.tensor([[1, 2, 3]]), torch.tensor([[0.0, 45.0, -45.0]]) if return_confidence else None
-+
-+
-+def _sampling_drafter(mode, cap):
-+    head = _CappingHead()
-+    target = SimpleNamespace(
-+        loaded_tp = False, logit_layer_idx = 0, modules = [head],
-+        config = SimpleNamespace(vocab_size = 8, unpadded_vocab_size = 6),
-+    )
-+    model = object.__new__(DFlash2Model)
-+    model.config = SimpleNamespace(output_multiplier = 1.0, final_logit_softcapping = cap,
-+                                   selector_softcap_mode = mode)
-+    model.attached_model = lambda: target
-+    model.selector = _RecordingSelector()
-+    return model, head
-+
-+
-+@pytest.mark.nogpu
-+def test_after_correction_takes_raw_head_logits_and_caps_the_confidence():
-+    model, head = _sampling_drafter("after_correction", 30.0)
-+    params = {"dflash2_anchor_ids": torch.tensor([[1]]), "export_draft_conf": True}
-+
-+    ids = DFlash2Model.sample_from_state(model, torch.zeros(1, 3, 4), params)
-+
-+    assert ids.tolist() == [[1, 2, 3]]
-+    # The head's own cap is skipped and the walk gets no cap either; padding columns aren't candidates
-+    assert head.params["head_raw_logits"] is True
-+    assert "head_raw_logits" not in params
-+    torch.testing.assert_close(model.selector.logits, torch.full((1, 2, 8), 45.0))
-+    assert model.selector.kwargs == {"vocab_size": 6, "scale": 1.0, "softcap": 0.0}
-+    expected = torch.tanh(torch.tensor([[0.0, 45.0, -45.0]]) / 30.0) * 30.0
-+    torch.testing.assert_close(params["draft_conf"], expected)
-+
-+
-+@pytest.mark.nogpu
-+def test_before_correction_caps_once_by_the_drafters_rule():
-+    # A drafter with its own cap: raw head logits, capped once in the selector's top-k
-+    model, head = _sampling_drafter("before_correction", 30.0)
-+    DFlash2Model.sample_from_state(model, torch.zeros(1, 3, 4), {"dflash2_anchor_ids": torch.tensor([[1]])})
-+    assert head.params["head_raw_logits"] is True
-+    assert model.selector.kwargs == {"vocab_size": 6, "scale": 1.0, "softcap": 30.0}
-+
-+    # Without one: the head's output as it is
++def test_dflash2_skips_target_prescale_and_softcap_for_muse_glimmer():
++    # Muse-Glimmer sets pre_scale=output_multiplier (0.196116) and softcap=20.0 on lm_head,
++    # while its DFlash2 drafter omits output_multiplier/final_logit_softcapping (defaults 1.0/0.0)
++    # and expects raw unscaled/uncapped logits so the unary terms match the selector codebook scale.
 +    model, head = _sampling_drafter("before_correction", 0.0)
++    head.pre_scale = 0.196116
 +    DFlash2Model.sample_from_state(model, torch.zeros(1, 3, 4), {"dflash2_anchor_ids": torch.tensor([[1]])})
-+    assert not head.params.get("head_raw_logits")
++    assert head.params["head_raw_logits"] is True
 +    assert model.selector.kwargs == {"vocab_size": 6, "scale": 1.0, "softcap": 0.0}
++
++    # SparseHead.topk with head_softcap=False also skips pre_scale and softcap
++    sh = object.__new__(SparseHead)
++    sh.linear = SimpleNamespace(pre_scale = 0.196116, softcap = 20.0, post_scale = 1.0)
++    sh.vocab_size = 6
++    sh.n_active = 4
++    sh.cols = torch.tensor([0, 1, 2, 3])
++    sh._logits = lambda x: torch.tensor([[10.0, 45.0, 20.0, 5.0]])
++    unary, cands = SparseHead.topk(sh, torch.zeros(1, 1, 4), k = 2, scale = 1.0, softcap = 0.0,
++                                   head_softcap = False, vocab_size = 6)
++    torch.testing.assert_close(unary[0, 0].sort(descending = True).values, torch.tensor([45.0, 20.0]))
+ 
+ 
+ @pytest.mark.nogpu

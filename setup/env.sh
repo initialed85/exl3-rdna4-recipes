@@ -60,4 +60,7 @@ else
     export EXL3_DEC_GROUP=${EXL3_DEC_GROUP:-1} EXL3_DEC_WARPS=${EXL3_DEC_WARPS:-4} EXL3_DEC_BLOCK_N=${EXL3_DEC_BLOCK_N:-16}
     # Q4W word-sliced kernel for 4-bit caches, 2 stages: 1.2-1.3x the packed kernel at q_len 4-8.
     export EXL3_DEC_Q4W=${EXL3_DEC_Q4W:-1} EXL3_DEC_STAGES=${EXL3_DEC_STAGES:-2}
+    # DFlash2 selector codebooks in pinned host RAM (upstream 2d8a9cd6 default): saves ~244 MiB VRAM on Qwen4
+    # (~197 MiB on Muse-Glimmer-1.5) with 100% bit-exact parity verified on RX 9070 XT. Set to 0 to keep in VRAM.
+    export EXL3_DFLASH2_HOST_CB=${EXL3_DFLASH2_HOST_CB:-1}
 fi

@@ -1,35 +1,28 @@
-From a28b4e563f07659ab14557997f2acb012315acd8 Mon Sep 17 00:00:00 2001
+From 0156b5602200848f0cc95d4533ec9fd21ffa8c69 Mon Sep 17 00:00:00 2001
 From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
-Date: Sat, 10 Oct 2026 20:34:11 +0530
-Subject: [PATCH 05/14] Split-decode attention: EXL3_DEC_* tuning and the Q4W
- kernel on the dense row layout
+Date: Sun, 20 Dec 2026 00:47:39 +0530
+Subject: [PATCH 1/6] Split-decode attention: EXL3_DEC_* tuning, Q4W kernel,
+ and shared-memory fallback
 
-Port of 0603ac1 onto dd39a01's dense (query, head) rows. EXL3_DEC_GROUP=1 raises the
-row cap from 32 to 128, so a verify step reads each K/V tile once per kv head (q_len 8 with
-Qwen3.8's group of 6 is 48 rows: two programs at the cap of 32). With it, the split target is
-8 programs per CU for single-token decode and 4 for verify (EXL3_DEC_SPLIT_MULT overrides).
-EXL3_DEC_WARPS / STAGES / BLOCK_N override the launch shape in the eager and graph-built paths
-alike. EXL3_DEC_Q4W=1 picks the word-sliced split kernel for 4-bit K/V, now with the dense row
-indexing. EXL3_DEC_BLOCK_H is gone: the dense layout has no per-program head count. No C++
-change, since configure_slot takes the program count from Python now.
+Add gfx1201 split-decode attention tuning knobs (EXL3_DEC_GROUP, EXL3_DEC_SPLIT_MULT,
+EXL3_DEC_WARPS, EXL3_DEC_STAGES, EXL3_DEC_BLOCK_N), the word-sliced Q4W split-decode
+kernel (EXL3_DEC_Q4W=1) on the dense row layout, single-stage shared-memory overflow
+fallback for both eager and BC graph builds, and single-split (FINAL) launch-cache keying.
 
-gfx1201, synthetic Q4 cache at 60k, one layer: q_len 8 499 us (default 1553), q_len 1 361 us
-(default 557), max error 1.9e-6 against the default kernel; the old tree's numbers were 503 and
-360.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-(cherry picked from commit 45fb813875e4bf147f8cf6d1c77d66ceaaee6962)
+Includes layout override and shared-memory fallback regression tests in
+tests/kernels/attention/test_paged_decode_layout.py and env var docs in doc/env_vars.md.
 ---
- doc/env_vars.md                               |  27 ++
- exllamav3/modules/attention_fn/bc_attn.py     |  15 +-
- .../modules/attention_fn/triton_paged.py      | 253 +++++++++++++++++-
- 3 files changed, 284 insertions(+), 11 deletions(-)
+ doc/env_vars.md                               |  28 ++
+ exllamav3/modules/attention_fn/bc_attn.py     |  24 +-
+ .../modules/attention_fn/triton_paged.py      | 277 +++++++++++++++++-
+ .../attention/test_paged_decode_layout.py     |  30 +-
+ 4 files changed, 337 insertions(+), 22 deletions(-)
 
 diff --git a/doc/env_vars.md b/doc/env_vars.md
-index 4ccaec78..ed4a7866 100644
+index 7f4f27ed..d2a7e88b 100644
 --- a/doc/env_vars.md
 +++ b/doc/env_vars.md
-@@ -48,6 +48,33 @@ span-heads head norms, non-EXL3 projections, compander-enabled quant cache, ...)
+@@ -48,6 +48,34 @@ span-heads head norms, non-EXL3 projections, compander-enabled quant cache, ...)
  the regular dispatch path by design. Unexpected errors while building the path are raised, not
  swallowed. Set to `0` to disable the path entirely.
  
@@ -38,7 +31,8 @@ index 4ccaec78..ed4a7866 100644
 +Split-decode attention, graph-captured and eager: a program takes up to 32 of a kv head's
 +(query position, GQA head) rows (`decode_row_layout`), so a verify step with more rows than that
 +(q_len 8 with a group of 6 is 48) still reads and dequantizes each K/V tile in two programs. `1`
-+raises the cap to 128 rows, one program per kv head for every q_len the kernel takes, and, unless
++raises the cap to 128 rows: one program per kv head while q_len x group <= 128 (every q_len up to
++16 for a group of 6 or 8; larger groups still split), and, unless
 +`EXL3_DEC_SPLIT_MULT` is set, aims for 8 (single-token) or 4 (multi-token) programs per CU
 +instead of 2. Tuned on gfx1201.
 +
@@ -64,42 +58,39 @@ index 4ccaec78..ed4a7866 100644
  
  Print one line per attention module/cache-layer pair when the graph-captured decode path is
 diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
-index ae5a5069..80379eac 100644
+index 18638a9c..f04964e5 100644
 --- a/exllamav3/modules/attention_fn/bc_attn.py
 +++ b/exllamav3/modules/attention_fn/bc_attn.py
-@@ -373,7 +373,9 @@ class BCAttn:
-             _HAS_GATHER,
-             combine_subtiles,
-             decode_row_layout,
--            _paged_attn_decode_split_kernel,
-+            decode_launch_overrides,
-+            decode_split_target,
-+            decode_split_kernel_for,
-             _paged_attn_decode_combine_kernel,
-             _paged_attn_decode_split_kernel_pq,
-             _paged_attn_decode_combine_kernel_pq,
-@@ -387,13 +389,19 @@ class BCAttn:
-         qh, kvh = self.num_q_heads, self.num_kv_heads
-         group_size = qh // kvh
+@@ -460,13 +460,17 @@ class BCAttn:
  
-+        # Per backend / architecture defaults (util/backend.py), each overridable by EXL3_DEC_* (shared with
-+        # the eager launch, so a fallback keeps the tuning)
-         block_n, split_warps, split_stages = attn_decode_config(dev, hd_pad)
+     def _dense_geometry(self, bsz: int, q_len: int):
+         import triton
+-        from .triton_paged import decode_row_layout
++        from .triton_paged import decode_row_layout, decode_launch_overrides, decode_split_target
+         hd_pad = triton.next_power_of_2(self.head_dim)
+         kvh = self.num_kv_heads
+         block_n, split_warps, split_stages = attn_decode_config(self.device, hd_pad)
 +        env_warps, env_stages, env_block_n = decode_launch_overrides()
 +        block_n = env_block_n or block_n
 +        split_warps = split_warps if env_warps is None else env_warps
 +        split_stages = split_stages if env_stages is None else env_stages
-         block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
+         block_rows, h_blocks = decode_row_layout(q_len, self.num_q_heads // kvh, hd_pad)
          programs = bsz * kvh * h_blocks
- 
-         # The live split count and split length are runtime kernel arguments derived from the
-         # block-table bound per call (patched into the graph); the grid is sized to the cap
--        target = 2 * _get_sm_count(dev)
-+        target = decode_split_target(_get_sm_count(dev), q_len)
+-        target = 2 * _get_sm_count(self.device)
++        target = decode_split_target(_get_sm_count(self.device), q_len)
          splits_cap = max(1, min(target // programs, 128))
-         window_left, window_right = _normalize_window(self.window_size)
+         return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap
  
-@@ -420,7 +428,8 @@ class BCAttn:
+@@ -505,7 +509,7 @@ class BCAttn:
+             _HAS_GATHER,
+             combine_subtiles,
+             decode_row_layout,
+-            _paged_attn_decode_split_kernel,
++            decode_split_kernel_for,
+             _paged_attn_decode_combine_kernel,
+             _paged_attn_decode_split_kernel_pq,
+             _paged_attn_decode_combine_kernel_pq,
+@@ -544,7 +548,8 @@ class BCAttn:
              SOFTCAP = float(self.softcap or 0.0), FINAL = False, HAS_SINKS = False,
              BLOCK_ROWS = block_rows, BLOCK_N = block_n,
          )
@@ -109,8 +100,26 @@ index ae5a5069..80379eac 100644
          if self.per_query:
              # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
              rb = self.module.rel_bias
+@@ -565,8 +570,15 @@ class BCAttn:
+                 SINK_ROWS = True, REL_EXTENT = rb.extent,
+                 D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
+             )
+-        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
+-                                  pointer_range_32 = self._pointer_range_32())
++        try:
++            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
++                                      pointer_range_32 = self._pointer_range_32())
++        except BCKernelTooLarge:
++            # Same fallback as the eager launch: a multi-stage pick that overflows at this row tile retries single-stage
++            if split_stages <= 1:
++                raise
++            k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, 1,
++                                      pointer_range_32 = self._pointer_range_32())
+ 
+         sig_c = {
+             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
 diff --git a/exllamav3/modules/attention_fn/triton_paged.py b/exllamav3/modules/attention_fn/triton_paged.py
-index 2fe34e68..41ba8348 100644
+index 2fe34e68..ea3c713b 100644
 --- a/exllamav3/modules/attention_fn/triton_paged.py
 +++ b/exllamav3/modules/attention_fn/triton_paged.py
 @@ -1377,6 +1377,205 @@ def _decode_split_body(
@@ -404,29 +413,118 @@ index 2fe34e68..41ba8348 100644
      cfg_block_n, cfg_warps, cfg_stages = attn_decode_config(q.device, hd_pad)
      if d_rel > 0 and q_len > 1 and not ROCM:
          # Multi-query factored bias gathers a (BLOCK_ROWS, T_W) fp16 slab: 8 warps / 1 stage avoids spills
-@@ -1754,6 +1990,7 @@ def paged_attn_triton_decode(
+@@ -1754,7 +1990,12 @@ def paged_attn_triton_decode(
          num_warps = cfg_warps
      if num_stages is None:
          num_stages = cfg_stages
-+    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile
-     candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
+-    candidates = halving_ladder(cfg_block_n) if block_n is None else [block_n]
++    # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile, then retries
++    # single-stage (a multi-stage pick, e.g. EXL3_DEC_STAGES, can overflow at the widest row tiles)
++    block_ns = halving_ladder(cfg_block_n) if block_n is None else [block_n]
++    candidates = [(num_stages, bn) for bn in block_ns]
++    if num_stages > 1:
++        candidates += [(1, bn) for bn in block_ns]
  
      group_size = n_q_heads // n_kv_heads
-@@ -1771,7 +2008,7 @@ def paged_attn_triton_decode(
+     block_rows, h_blocks = decode_row_layout(q_len, group_size, hd_pad)
+@@ -1771,13 +2012,16 @@ def paged_attn_triton_decode(
      dev = q.device.index
      if dev not in _decode_sm_count:
          _decode_sm_count[dev] = torch.cuda.get_device_properties(q.device).multi_processor_count
 -    target = 2 * _decode_sm_count[dev]
 +    target = decode_split_target(_decode_sm_count[dev], q_len)
++
++    def split_count(block_n):
++        if num_splits is not None:
++            return num_splits
++        return max(1, min(target // programs, triton.cdiv(max_k_len, 1 * block_n), 128))
  
      def prepare(block_n):
          """Split count, partial buffers and the split kernel's argument list for one kv tile."""
-@@ -1800,7 +2037,7 @@ def paged_attn_triton_decode(
+-        splits = num_splits
+-        if splits is None:
+-            splits = max(1, min(target // programs, triton.cdiv(max_k_len, 1 * block_n), 128))
++        splits = split_count(block_n)
+         split_len = triton.cdiv(triton.cdiv(max_k_len, splits), block_n) * block_n
+         if splits > 1:
+             partial_o = torch.empty(programs * splits * block_rows * hd_pad, dtype = torch.float32, device = q.device)
+@@ -1799,13 +2043,16 @@ def paged_attn_triton_decode(
+         return args, splits, partial_o, partial_ml
  
      with torch.cuda.device(q.device):
++        # The single-split (FINAL) specialization has its own footprint, and the automatic split count depends on
++        # the kv tile, so the key carries FINAL per candidate
++        finals = tuple(split_count(bn) == 1 for _, bn in candidates)
          pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
 -                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
-+                    window_right >= 0, has_sinks, num_warps, num_stages, tuple(candidates), split_kernel.__name__) + \
++                    window_right >= 0, has_sinks, num_warps, tuple(candidates), finals, split_kernel.__name__) + \
                     ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
-         block_n = pick_config(
+-        block_n = pick_config(
++        num_stages, block_n = pick_config(
              q.device, "paged_attn_decode", pick_key, candidates,
+-            lambda bn: shared_bytes(split_kernel, prepare(bn)[0],
+-                                    num_warps = num_warps, num_stages = num_stages))
++            lambda c: shared_bytes(split_kernel, prepare(c[1])[0],
++                                   num_warps = num_warps, num_stages = c[0]))
+         args, num_splits, partial_o, partial_ml = prepare(block_n)
+ 
+         if k is not None and kv_append_len:
+diff --git a/tests/kernels/attention/test_paged_decode_layout.py b/tests/kernels/attention/test_paged_decode_layout.py
+index a10e92a6..ab7c0510 100644
+--- a/tests/kernels/attention/test_paged_decode_layout.py
++++ b/tests/kernels/attention/test_paged_decode_layout.py
+@@ -11,6 +11,7 @@ import torch
+ from exllamav3.modules.attention_fn.triton_paged import (
+     decode_row_layout, paged_attn_triton_decode, paged_attn_triton_prefill,
+ )
++from exllamav3.modules.attention_fn import smem
+ from testlib.attention import rand_packed_cache
+ 
+ 
+@@ -23,7 +24,8 @@ def make_caches(n_kv, head_dim, bits, num_pages, page_size, device):
+ 
+ 
+ @pytest.mark.nogpu
+-def test_row_layout_shapes():
++def test_row_layout_shapes(monkeypatch):
++    monkeypatch.delenv("EXL3_DEC_GROUP", raising = False)
+     # 5-token verify over a 6-head group: one 32-row program
+     assert decode_row_layout(5, 6, 128) == (32, 1)
+     assert decode_row_layout(5, 6, 256) == (32, 1)
+@@ -33,6 +35,18 @@ def test_row_layout_shapes():
+     assert decode_row_layout(1, 1, 256) == (16, 1)
+ 
+ 
++@pytest.mark.nogpu
++def test_row_layout_shapes_group_override(monkeypatch):
++    # EXL3_DEC_GROUP=1: rows capped at 128 instead of 32, so a kv head's rows share one program while they fit
++    monkeypatch.setenv("EXL3_DEC_GROUP", "1")
++    assert decode_row_layout(8, 8, 128) == (64, 1)
++    assert decode_row_layout(8, 6, 256) == (64, 1)
++    assert decode_row_layout(16, 6, 256) == (128, 1)
++    assert decode_row_layout(1, 6, 256) == (16, 1)
++    assert decode_row_layout(16, 16, 128) == (128, 2)
++    assert decode_row_layout(16, 32, 128) == (128, 4)
++
++
+ @pytest.mark.parametrize("head_dim", [128, 256])
+ @pytest.mark.parametrize("bits", [0, 4])
+ @pytest.mark.parametrize("q_len", [1, 2, 3, 5, 8])
+@@ -56,3 +70,17 @@ def test_decode_layout_vs_prefill(device, head_dim, bits, q_len, group, num_spli
+     o_dec = paged_attn_triton_decode(**common, num_splits = num_splits)
+     o_pre = paged_attn_triton_prefill(**common)
+     torch.testing.assert_close(o_dec, o_pre, rtol = 0, atol = 2e-3)
++
++
++@pytest.mark.parametrize("split_order", [(1, 16), (16, 1)])
++@torch.inference_mode()
++def test_decode_stage_fallback(device, monkeypatch, split_order):
++    # EXL3_DEC_STAGES=2 with the Q4W kernel at a 128-row tile (16 q heads per kv head, 8-token verify, head_dim 256)
++    # overflows 64 KB of shared memory, single-split (FINAL) only on gfx1201; the launch must drop to single-stage
++    # instead of raising, and a pick cached for one split count must not be reused for the other
++    for name, value in (("EXL3_DEC_GROUP", "1"), ("EXL3_DEC_Q4W", "1"), ("EXL3_DEC_STAGES", "2"),
++                        ("EXL3_DEC_BLOCK_N", "16")):
++        monkeypatch.setenv(name, value)
++    monkeypatch.setattr(smem, "_picks", {})
++    for num_splits in split_order:
++        test_decode_layout_vs_prefill(device, head_dim = 256, bits = 4, q_len = 8, group = 16, num_splits = num_splits)

@@ -2,7 +2,7 @@
 
 Run **Qwen4-35B-A3B** (256k daily driver or **native 1M context**) on a single 16 GB AMD RX 9070 XT (`gfx1201`) with DFlash2, vision, and tool calling as a local OpenAI-compatible server.
 
-Also ships 16 GB RAM profiles for **Qwen3.8-27B** and **Inkling 2 Mini**. Built on patched [ExLlamaV3](https://github.com/turboderp-org/exllamav3) (`889cdeb9`) and unmodified [TabbyAPI](https://github.com/theroyallab/tabbyAPI) (`4d49d47`).
+Also ships 16 GB RAM profiles for **Qwen3.8-27B** and **Inkling 2 Mini**. Built on patched [ExLlamaV3](https://github.com/turboderp-org/exllamav3) (`7c6c5b1f`, `v1.7.4` + dev) and unmodified [TabbyAPI](https://github.com/theroyallab/tabbyAPI) (`993867f`).
 
 ## Quick start
 
@@ -68,10 +68,11 @@ At **native 1M** (`CTX=1m`, `chunk_size: 2048`), Qwen4 holds **1,887–1,924 tok
 
 ## What the patches add
 
-- **gfx12 WMMA multi-row GEMV** — verifies 2–32 draft tokens together (including sliced QKV/GDN and half-integer `mul1` rates).
-- **32-row graphed `GatedMLP`** — extends single-call ROCm decode graphs from 8 to 32 rows.
-- **Split-decode attention & Q4W** — faster long-context GQA decode on 4-bit KV caches.
-- **Looped DFlash2 for Inkling** — upstreamed in [PR #713](https://github.com/turboderp-org/exllamav3/pull/713).
+- **gfx12 WMMA multi-row GEMV** — verifies 2–32 draft tokens together, including sliced QKV/GDN and half-integer `1.5/2.5/3.5 bpw mul1` rates.
+- **32-row graphed `GatedMLP`** — extends single-call ROCm decode graphs from 8 to 32 rows with output-dtype graph keying.
+- **Split-decode attention & Q4W** — faster long-context GQA decode on 4-bit KV caches with shared-memory fallback.
+- **DFlash2 `pre_scale` raw logits** — fixes acceptance (+77% relative on Muse-Glimmer) when the target `lm_head` applies `pre_scale`.
+- **Now upstream in `7c6c5b1f`** — looped Inkling DFlash2 ([PR #713](https://github.com/turboderp-org/exllamav3/pull/713)) and `EXL3_DFLASH2_HOST_CB=1` (`-244 MiB` VRAM, bit-exact on RX 9070 XT).
 
 ## Documentation
 
@@ -81,7 +82,7 @@ Full guides live in [docs/](docs/) and [notes/](notes/):
 - [16 GB RAM models: Qwen3.8-27B & Inkling 2 Mini](docs/models.md)
 - [Troubleshooting, host ROCm packages & GPU hang triage](docs/troubleshooting.md)
 - [Container flags, storage & image builds](container/README.md) · [Open WebUI setup](serve/open-webui.md)
-- [Patch breakdown (14 commits)](patches/README.md) · [Measurements](notes/measurements.md)
+- [Patch breakdown (6 commits)](patches/README.md) · [Measurements](notes/measurements.md)
 - [Benchmarks](bench/README.md) · [HIP kernel probes](kernels/README.md) · [Research log](notes/research-log.md) · [Reviews](notes/reviews.md)
 
 <details><summary>Credits and licences</summary>

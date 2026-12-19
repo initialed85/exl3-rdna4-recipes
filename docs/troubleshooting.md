@@ -84,8 +84,8 @@ Keep the model and prompt fixed, then repeat the request after each change.
 | Inkling | `EXL3_TUNING=0 serve/run_tabby_inkling.sh` |
 | Container | `EXL3_TUNING=0 container/run.sh` with your usual `MODEL` and other settings |
 
-`EXL3_TUNING=0` disables the RDNA4 kernel overrides but leaves the Inkling DFlash2 hook (`0008`) and upstream's
-`EXL3_MOE_SHARED_STREAM=auto` in place.
+`EXL3_TUNING=0` disables the RDNA4 kernel overrides but leaves the DFlash2 `pre_scale` fix (`0005`) and upstream's
+`EXL3_MOE_SHARED_STREAM=auto` and `EXL3_DFLASH2_HOST_CB=1` defaults in place (Inkling's looped DFlash2 hook is now upstream in `7c6c5b1f`).
 
 ### Identify a hanging shader
 

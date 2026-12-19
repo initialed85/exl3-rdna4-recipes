@@ -3,16 +3,18 @@
 # environment, e.g. EXLLAMAV3_GIT_URL=/path/to/local/mirror setup/build_exllamav3.sh
 # (TABBY_URL, without GIT, is the running server's address in the bench scripts; it isn't used here.)
 
-# ExLlamaV3 dev at 889cdeb9 (2026-12-09, v1.7.1 + 29 commits): includes upstream's ROCm CPU-MoE aux-stream fix
-# (7aba3edf, resolving our #706 via EXL3_MOE_SHARED_STREAM=auto), ROCm hd_pad=256 sliced-staging attention tuning
-# (069598ed), C++ GDN rewind jobs (ace41b25), improved GEMM/GEMV autotuner (e7a7bf42), TRITON_DEFAULT_FP_FUSION
-# guard (d5bac3c6), and Job cache_salt (#705/#710), on top of e900f844 (#686 Qwen4 DFlash2 export, #697/#699, RDNA4 ports).
-# Our patch is `git diff <commit> rdna4-889cdeb9`: 14 commits (dropped our ROCm EXL3_MOE_SHARED_STREAM=0 patch now that
-# 7aba3edf is upstream; added a 5-line mock-layer guard in block_sparse_mlp.py for upstream's new schedule tests); see
-# patches/README.md. The previous base is still available:
+# ExLlamaV3 dev at 7c6c5b1f (2026-12-19, v1.7.4 + 77 commits): includes upstream looped DFlash2 for Inkling 2 Mini
+# (#713 / 6c559324), EXL3_DFLASH2_HOST_CB=1 default (2d8a9cd6, -244 MiB VRAM on Qwen4), PR #641 adaptive draft reach
+# cut (dynamic_draft_tokens), QSA/DSA hot-token cache, SoloSpec & fused LoRA GEMM, gfx1201 quantizer speedups
+# (#768-#772), loader VRAM-leak/accounting fixes, and NemoChonk / MXFP4 / WideResidual / NoPE sparse MQA kernels.
+# Our patch is `git diff <commit> 53b2b117`: 6 atomic commits (feat/rdna4-on-upstream-dev), adding half-integer
+# 1.5/2.5/3.5 bpw mul1 gfx12 WMMA multi-row GEMV and the Muse-Glimmer DFlash2 pre_scale raw-logits fix alongside
+# gfx12 WMMA GEMV, 32-row GatedMLP, split-decode Q4W/tuning, and GPU-owner tests (dropped looped Inkling DFlash2,
+# merged upstream in #713, and the old BlockSparseMLP LoRA/mock guards superseded upstream); see patches/README.md.
+# The previous base is still available:
 #   EXLLAMAV3_COMMIT=0662fac591992c6d5f11d041b1cf2136d62e536d EXLLAMAV3_PATCH=patches/previous/exllamav3-rdna4-0662fac.patch
 EXLLAMAV3_GIT_URL=${EXLLAMAV3_GIT_URL:-https://github.com/turboderp-org/exllamav3}
-EXLLAMAV3_COMMIT=${EXLLAMAV3_COMMIT:-889cdeb9ed1b01da34793a521b56bc366b36ca83}
+EXLLAMAV3_COMMIT=${EXLLAMAV3_COMMIT:-7c6c5b1f0abbce20ef7ef2c33148d8914f3fdbaa}
 EXLLAMAV3_PATCH=${EXLLAMAV3_PATCH:-patches/exllamav3-rdna4.patch}   # paths are relative to the repo root
 
 # Optional: upstream PR #423 (DFlash2 rejection sampling, by @rafatxf), applied after the main patch. Off by default
@@ -20,9 +22,11 @@ EXLLAMAV3_PATCH=${EXLLAMAV3_PATCH:-patches/exllamav3-rdna4.patch}   # paths are 
 WITH_PR423=${WITH_PR423:-0}
 PR423_PATCH=${PR423_PATCH:-patches/previous/pr423-dflash2-rejection-sampling-0662fac.patch}
 
-# TabbyAPI, main branch (2026-12-02: the Inkling tool format and MTP drafting). It accepts ROCm GPUs natively (since 2fd6cc7), so no patch. Set TABBY_PATCH to a file to apply one.
+# TabbyAPI, main branch at 993867f (2026-12-19: sparse_kv_sysmem_layers, shared_chunk_size / prefill_cooldown,
+# cache_salt, singleton tool parameter type arrays, native Xet transfers, exllamav3 >= 1.7.2). It accepts ROCm GPUs
+# natively (since 2fd6cc7), so no patch. Set TABBY_PATCH to a file to apply one.
 TABBY_GIT_URL=${TABBY_GIT_URL:-https://github.com/theroyallab/tabbyAPI}
-TABBY_COMMIT=${TABBY_COMMIT:-4d49d479b280ad54fab6121104a68e16bda04e12}
+TABBY_COMMIT=${TABBY_COMMIT:-993867f07e31d85599671e8bc3933ab3a0489fe5}
 TABBY_PATCH=${TABBY_PATCH:-}
 
 # PyTorch for ROCm. The wheels ship their own ROCm 7.2 libraries; the system ROCm (7.2 on Fedora 45) is only
