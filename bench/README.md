@@ -6,7 +6,15 @@ Run every script from the repo root with the environment active (`source setup/e
 
 These talk to TabbyAPI over its OpenAI-compatible API. By default they use `http://127.0.0.1:8096/v1` and the first `api_key` in `tabbyAPI/api_tokens.yml`. Set `TABBY_URL` and `TABBY_API_KEY` (or `TABBY_TREE` for another TabbyAPI checkout) to target a different server.
 
-Every script exits nonzero if a request fails; `bench_api.py` and `context_bench.py` also exit nonzero on an empty completion. Those two scripts count tokens with `MODEL_DIR/tokenizer.json` (default `models/Qwen3.8-27B-EXL3-SC3.0bpw-H4/tokenizer.json`). Pass `MODEL_DIR=models/Inkling-2-Mini-EXL3-3.6bpw` when timing Inkling 2 Mini.
+A failed request makes the script exit nonzero. `bench_api.py` and `context_bench.py` also reject empty completions.
+Both count tokens with `MODEL_DIR/tokenizer.json`. **The benchmark default is Qwen3.8**, even when the server runs Qwen4.
+Choose the directory matching the loaded model before [comparing results](../notes/measurements.md).
+
+| Host profile | Tokenizer setting |
+|---|---|
+| Qwen4-35B-A3B | `export MODEL_DIR=models/Qwen4-35B-A3B-EXL3-3.65bpw` |
+| Qwen3.8-27B | `export MODEL_DIR=models/Qwen3.8-27B-EXL3-SC3.0bpw-H4` |
+| Inkling 2 Mini | `export MODEL_DIR=models/Inkling-2-Mini-EXL3-3.6bpw` |
 
 | Script | What it does |
 |---|---|
@@ -53,7 +61,7 @@ These load weights or run kernels directly on the GPU, so stop TabbyAPI first (`
 | `bench_batch_sanity.py [--bsz 2 4] [--out FILE]` | Runs `N` prompts together at batch size `N` and reports common-prefix length against single-request runs, exact match, non-ASCII share, and longest repeated-token run. Exits nonzero on generator errors, unfinished/empty jobs, or if jobs never decoded together. `--out` writes JSON even on failure. Speeds are generator-only. |
 | `vram_breakdown.py` | Reports allocated VRAM per component (draft, main weights, KV cache) and the largest tensors. |
 
-The GPU tests shipped inside our ExLlamaV3 patch (`test_gemv32.py`, `test_greedy_equal.py`) still default to `models/Qwen3.8-27B-EXL3-3.0bpw`, the plain quant they were written against. Pass `--model ../models/Qwen3.8-27B-EXL3-SC3.0bpw-H4` from `exllamav3/` to test the current default:
+The GPU tests shipped inside our ExLlamaV3 patch (`test_gemv32.py`, `test_greedy_equal.py`) still default to `models/Qwen3.8-27B-EXL3-3.0bpw`, the plain quant they were written against. Pass `--model ../models/Qwen3.8-27B-EXL3-SC3.0bpw-H4` from `exllamav3/` to test the Qwen3.8 profile:
 
 ```bash
 source setup/env.sh && cd exllamav3 && PYTHONPATH=$PWD python test_gemv32.py --model ../models/Qwen3.8-27B-EXL3-SC3.0bpw-H4 --draft

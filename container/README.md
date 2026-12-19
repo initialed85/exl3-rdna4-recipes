@@ -1,6 +1,13 @@
 # Container
 
-One image serves all three profiles with our RDNA4-patched ExLlamaV3 (`889cdeb9`, v1.7.1 + 29) and TabbyAPI (`4d49d47`): **Qwen4-35B-A3B** (default) with RadixArk's DFlash2 drafter at 256k shared context (or `CTX=1m` for native 1M context, half or 240/256 of each layer's routed experts on the CPU), **Qwen3.8-27B** (`MODEL=qwen38`, alias `MODEL=qwen`) with DFlash2 at 96k (128k optional), or **Inkling 2 Mini** (`MODEL=inkling`) with inco.ai's DFlash2 drafter at 128k. Model weights download once into a host directory and mount read-only.
+One image serves all three profiles with RDNA4-patched ExLlamaV3 (`889cdeb9`, v1.7.1 + 29) and TabbyAPI (`4d49d47`).
+Weights download once to the host and mount read-only. [Jump to launch commands](#run).
+
+| Profile | Selection | Shared context | DFlash2 draft |
+|---|---|---|---|
+| [Qwen4-35B-A3B](../docs/qwen4.md) | `MODEL=qwen4` (default) | 256k or native 1M | RadixArk |
+| [Qwen3.8-27B](../docs/models.md#qwen38-27b) | `MODEL=qwen38` or `MODEL=qwen` | 96k or 128k | inco.ai |
+| [Inkling 2 Mini](../docs/models.md#inkling-2-mini) | `MODEL=inkling` | 128k | inco.ai |
 
 ## Host requirements
 
@@ -12,7 +19,23 @@ One image serves all three profiles with our RDNA4-patched ExLlamaV3 (`889cdeb9`
 - Docker or Podman.
 - The `amdgpu` kernel driver, included in current distro kernels (check that `/dev/kfd` exists).
 
-The host needs no ROCm, compiler, or Python. Tested with rootless Podman on Fedora 44 and 45 (Parth's RX 9070 XT): Qwen3.8 and Inkling 2 Mini matched the host install at the same speed and passed the local-ai registry gates, and Qwen4 (`256k` default with `chunk_size: 2048`) passed Podman smoke tests on `ghcr.io/parth-thakre/exl3-rdna4@sha256:c56097e8...` (built from `67bc5af` on `e900f844`: `68.6 s` load, `14,135 MiB` VRAM, `avx512-vbmi`, 7 threads, `134.0 tok/s` cold code decode, effort alias `medium` → `410`, `get_weather` tool call, `2,344 tok/s` 25k needle recall, 0 alloc retries; full 256k/1M sweeps are from the host install, [`notes/measurements.md`](../notes/measurements.md#qwen4-35b-a3b-2026-12-04)). The `889cdeb9` base lands in `:latest` on the next GHCR build. Note that `install.sh`, `container/run.sh`, and `entrypoint.sh download` now default to **Qwen4-35B-A3B** (~39.6 GB, 32 GB RAM) instead of Qwen3.8-27B — existing Qwen3.8 users should pass `MODEL=qwen38` (or `MODEL=qwen`). The Docker path (Omarchy's default) handles both rootful and rootless Docker, though it has not been tested yet.
+The host needs no ROCm, compiler, or Python.
+
+### Tested configurations
+
+Rootless Podman on Fedora 44 and 45 used the RX 9070 XT. The full 256k and 1M sweeps used a host install.
+
+- **Qwen3.8 and Inkling** matched host speed and passed the local-ai registry gates.
+- **Qwen4 at 256k** passed a smoke test on `ghcr.io/parth-thakre/exl3-rdna4@sha256:c56097e8...`, built from `67bc5af` on `e900f844`.
+  With `chunk_size: 2048` the model loaded in 68.6 s at 14,135 MiB VRAM using 7 `avx512-vbmi` threads.
+  Cold code ran at 134.0 tok/s and 25k needle recall at 2,344 tok/s, with 0 allocation retries.
+  The `medium` effort alias returned `410` and the `get_weather` tool call passed.
+- **Qwen4 at native 1M** also passed a [Podman smoke test](../notes/measurements.md#qwen4-35b-a3b-2026-12-04) on an earlier build.
+- **Docker**, the Omarchy default, supports rootful and rootless use. Both paths remain untested.
+
+For `889cdeb9`, use an image built after the rebase.
+`install.sh`, `container/run.sh` and `entrypoint.sh download` default to Qwen4 (~39.6 GB, 32 GB RAM).
+Existing Qwen3.8 users can pass `MODEL=qwen38` or `MODEL=qwen`.
 
 ## Run
 
@@ -48,11 +71,30 @@ container/run.sh stop
 
 The one-liner takes the same settings, e.g. `curl -fsSL .../install.sh | MODEL=qwen38 bash` or `| SPLIT=160 bash`. One model runs at a time; starting another replaces the running container.
 
-`container/run.sh` picks Docker if it works for your user, otherwise Podman (set `CT=docker` or `CT=podman` to force one). Models download into `~/.cache/exl3-rdna4/models` (`MODELS` changes the path), and interrupted downloads resume on the next run. Other settings: `MODEL` (`qwen4` default, `qwen38`/`qwen`, or `inkling`), `CTX` (e.g. `1m` for Qwen4's native 1M preset, or `<n>k`), `BATCH` (requests decoded together; default 4 for Qwen4, 3 for Qwen3.8/Inkling), `VISION=0|1` (Qwen4: vision tower on/off, default 1, off in `CTX=1m`), `DRAFT=mtp` (Qwen4 or Inkling with built-in MTP head), `DRAFT=none` (Qwen4 without drafting), `SPLIT` (Qwen4: routed experts per layer on CPU, 0–255, default 128, 240 in `CTX=1m`), `PINNED=1` (Qwen4: pinned expert arena; default 0), `NGRAM_RAM=1` (Qwen4: load n-gram table into RAM; untested, 48–64 GB estimated), `PORT` (default `8096`), `IMAGE`, `ALLOW_NOT_STOCK=1`, and `NO_TRIAGE=1`. `EXL3_MOE_CPU_THREADS` sets Qwen4's CPU threads (default: every physical core but one).
+## Launcher settings
+
+`container/run.sh` picks Docker if it works for your user, otherwise Podman (set `CT=docker` or `CT=podman` to force one). The one-line installer places the recipe in `~/.local/share/exl3-rdna4-recipe` by default.
+Models download into `~/.cache/exl3-rdna4/models` (`MODELS` changes the path), and interrupted downloads resume on the next run.
+
+| Variable | Purpose |
+|---|---|
+| `MODEL` | Choose a profile from the table above. |
+| `CTX` | Set `<n>k` or use `1m` for the complete Qwen4 preset. |
+| `BATCH` | Decode requests together. Defaults to 4 for Qwen4 and 3 for the other models, or 1 at native 1M. |
+| `VISION` | Qwen4 vision tower, on (`1`) by default and off (`0`) at native 1M. |
+| `DRAFT` | Use `mtp` for the built-in Qwen4 or Inkling head, or `none` to disable drafting on Qwen4. |
+| `SPLIT` | Qwen4 CPU experts per layer, 0–255. Defaults to 128 at 256k and 240 at native 1M. |
+| `PINNED` | Set `1` for a pinned Qwen4 expert arena. Default `0`. |
+| `NGRAM_RAM` | Set `1` to load the Qwen4 n-gram table into RAM. Failed on 32 GB, estimated 48–64 GB untested. |
+| `EXL3_MOE_CPU_THREADS` | Qwen4 CPU threads. Defaults to all physical cores except one. |
+| `PORT` / `IMAGE` | Override port `8096` or the container image. |
+| `ALLOW_NOT_STOCK=1` / `NO_TRIAGE=1` | Skip the overdrive warning or automatic triage offer. |
 
 The API is OpenAI-compatible with no key. It binds to `127.0.0.1` only, blocks cross-origin browser requests (`allowed_origins: []`), and disables remote image URL fetching (`disable_fetch_requests: true`). Put an authenticating reverse proxy in front before exposing it beyond localhost. TabbyAPI's built-in chat page is at `http://127.0.0.1:8096/ui/`.
 
-If startup fails, `run.sh` offers to launch `./triage.sh` with Claude Code, Codex, or OpenCode. For GPU hangs or garbled output, see ["GPU hangs and wrong output"](../README.md#gpu-hangs-and-wrong-output) in the main README. `run.sh` forwards `EXL3_*` variables (`EXL3_TUNING=0`, `EXL3_QC_STAGING=0`, and the rest from `setup/env.sh`, excluding `EXL3_MODELS` and `EXL3_TREE`) and ROCm debug variables (`AMD_LOG_LEVEL`, `AMD_LOG_MASK`, `AMD_SERIALIZE_KERNEL`, `AMD_SERIALIZE_COPY`, `HIP_LAUNCH_BLOCKING`) into the container.
+If startup fails, `run.sh` offers to launch `./triage.sh` with Claude Code, Codex, or OpenCode. For GPU hangs or garbled output, follow the [troubleshooting guide](../docs/troubleshooting.md#gpu-hangs-and-wrong-output).
+
+`run.sh` forwards `EXL3_*` variables (`EXL3_TUNING=0`, `EXL3_QC_STAGING=0`, and the rest from `setup/env.sh`, excluding `EXL3_MODELS` and `EXL3_TREE`) and ROCm debug variables (`AMD_LOG_LEVEL`, `AMD_LOG_MASK`, `AMD_SERIALIZE_KERNEL`, `AMD_SERIALIZE_COPY`, `HIP_LAUNCH_BLOCKING`) into the container.
 
 **Omarchy.** Docker is preinstalled, so `container/run.sh` is enough. If Docker reports permission denied, add your user to the `docker` group (`sudo usermod -aG docker $USER`) and log back in.
 
@@ -84,9 +126,11 @@ Pass `-e CTX=1m` for Qwen4's native 1M preset (`1024k`, `BATCH=1`, `SPLIT=240`, 
 
 ## Build
 
+Choose the default branch or a commit that is already available on GitHub.
+
 ```bash
 podman build -f container/Dockerfile -t exl3-rdna4 container                    # from GitHub (main)
-podman build -f container/Dockerfile --build-arg RECIPE_COMMIT=<commit> -t exl3-rdna4 container
+podman build -f container/Dockerfile --build-arg RECIPE_COMMIT="$(git rev-parse HEAD)" -t exl3-rdna4 container
 ```
 
 The build stage runs this repo's `setup/` scripts on AMD's ROCm 7.2.4 Ubuntu 24.04 image, so it compiles the extension the same way a host install does. The runtime stage is plain Ubuntu 24.04 with Python 3.12, `gcc`, and `python3.12-dev` (needed by Triton at runtime); the extension's ROCm shared libraries come from the PyTorch ROCm wheel. The finished image is about 17 GB, mostly from that wheel. A build takes 30 to 60 minutes and needs no GPU.

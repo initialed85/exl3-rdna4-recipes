@@ -9,6 +9,7 @@ The detail behind the main [`README.md`](../README.md): how each profile and pat
   - [What 128k needs, and what lowers it (2026-10-14)](#what-128k-needs-and-what-lowers-it-2026-10-14)
 - [Recommended request settings](#recommended-request-settings)
 - [Results](#results)
+  - [RDNA4 WMMA comparison](#rdna4-wmma-comparison)
   - [Qwen4-35B-A3B (2026-12-04)](#qwen4-35b-a3b-2026-12-04)
   - [Inkling 2 Mini (2026-12-03)](#inkling-2-mini-2026-12-03)
   - [Current base (since 2026-10-12)](#current-base-since-2026-10-12)
@@ -143,14 +144,37 @@ Diamond questions it scored 88.4% against 82.8% for `medium` on the same build, 
 
 ## Results
 
-All numbers are from the one RX 9070 XT, measured on 5-13 October 2026 with the scripts in `bench/` (plus later port
-checks, the 2026-12-03 Inkling 2 Mini runs and the 2026-12-04 Qwen4-35B-A3B runs below). The main model
-is turboderp's plain 3.0 bpw quant except in "Current base" and "Self-calibrated 3.0 bpw" below and the rows marked SC H4 (the current
-default, about 3% slower on greedy code; that section). The batching section, the self-calibrated comparison and rows
+All measurements use the same RX 9070 XT. The original Qwen3.8 tests ran on 5–13 October 2026 with the scripts in `bench/`.
+Later sections identify the builds used for the port checks, Inkling 2 Mini, Qwen4 and the separate WMMA comparison.
+
+The original Qwen3.8 results use turboderp's plain 3.0 bpw quant except in "Current base", "Self-calibrated 3.0 bpw"
+and the rows marked SC H4. SC H4 is the Qwen3.8 default and ran about 3% slower on greedy code.
+
+The batching section, the self-calibrated comparison and rows
 marked "new base" are on exllamav3 0662fac + our patches (the previous base) and TabbyAPI 2fd6cc7; "Current base"
 tracks each move from 9cc3bd1 through v1.6.5, v1.6.6, v1.6.7, `b053208`, `ba40190`, `ee128030`, and `e900f844` to the current base `889cdeb9` (v1.7.1 + 29); the rest are on the old base (exllamav3 f1cf869 + the single-request
 patches, TabbyAPI f07131c). Context sizes like "80k" mean the server's `max_seq_len`/`cache_size` (80k = 81,920
 tokens).
+
+### RDNA4 WMMA comparison
+
+This separate test compares plain ExLlamaV3 `dev` at `7c6c5b1f` with the RDNA4 rebase at `53b2b117`.
+The [installer](../setup/versions.sh) still pins `889cdeb9`. These runs used an RX 9070 XT (16 GB), Ryzen 7 9700X,
+32 GB RAM and ROCm 7.2 with `reasoning_effort="high"` and a 32k Q4 KV cache. All rates are decode tokens per second.
+
+| Qwen4-35B-A3B · 3.65 bpw | Batch 1 | Batch 4 |
+|---|---:|---:|
+| Plain upstream | 107.58 | 149.79 |
+| RDNA4 WMMA | 138.92 (+29.1%) | 174.09 (+16.2%) |
+| RDNA4 WMMA with [dynamic drafting, PR #641](https://github.com/turboderp-org/exllamav3/pull/641) | — | 197.69 (+32.0%) |
+
+| Muse-Glimmer-1.5 · 3.5 bpw | Batch 1 | Batch 2 |
+|---|---:|---:|
+| Plain upstream | 17.25 | 27.83 |
+| With the `pre_scale` fix | 25.90 | 36.34 |
+| Full RDNA4 WMMA with half-integer `mul1` | 83.20 (4.82×) | 118.81 (4.27×) |
+
+Gains compare each run against plain upstream at the same batch size. We benchmarked Muse-Glimmer separately from the [launcher profiles](../README.md#profiles) for Qwen4, Qwen3.8 and Inkling.
 
 ### Qwen4-35B-A3B (2026-12-04)
 
