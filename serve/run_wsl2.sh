@@ -20,14 +20,17 @@ case ${MODEL:-qwen38} in
     # The example config's 4 GB cache of recurrent states doesn't fit this limit; 1 GB does
     qwen38)
         gb=${WSL_MEM_MAX:-6}
+        cfg=${TABBY_TREE:-${TABBY_DIR:-$ROOT/tabbyAPI}}/config.yml
         cmd=("$ROOT/serve/run_tabby.sh" --sysmem-recurrent-cache 1024 "$@") ;;
     glimmer | glimmer30)
         gb=${WSL_MEM_MAX:-8}
+        cfg=${GLIMMER_CONFIG:-$ROOT/serve/config.glimmer.yml}
         # Windows WDDM keeps ~1.1 GiB VRAM for the desktop; 128k + 1024-token prefill chunks fit cleanly with DFlash2
         export CTX=${CTX:-128k} CHUNK=${CHUNK:-1024} RECURRENT_CACHE=${RECURRENT_CACHE:-1024}
         cmd=("$ROOT/serve/run_tabby_glimmer.sh" "$@") ;;
     inkling)
         gb=${WSL_MEM_MAX:-8}
+        cfg=${INKLING_CONFIG:-$ROOT/serve/config.inkling.yml}
         # Default 128k / chunk_size 2048 / reserve 768 OOMs under Windows WDDM; these defaults fit cleanly on 16 GB
         export CTX=${CTX:-64k} BATCH=${BATCH:-1} DRAFT=${DRAFT:-mtp}
         export CHUNK=${CHUNK:-1024} RESERVE=${RESERVE:-512} RECURRENT_CACHE=${RECURRENT_CACHE:-1024}
@@ -36,26 +39,38 @@ case ${MODEL:-qwen38} in
 esac
 [[ $gb =~ ^[1-9][0-9]*$ ]] || die "WSL_MEM_MAX should be a number of GB, not $gb"
 
-port=${PORT:-8096}
-for ((i = 1; i <= $#; i++)); do
-    case ${!i} in
-        --port=*) port=${!i#--port=} ;;
-        --port|-p)
-            j=$((i + 1))
-            [ "$j" -le $# ] && port=${!j} ;;
-    esac
-done
+# Resolve the port TabbyAPI will actually listen on: active config's network.port, plus --port/-p for qwen38
+# (glimmer/inkling use --config, where TabbyAPI ignores CLI flags and those launchers reject extra arguments).
+port=8096
+if [ -f "$cfg" ]; then
+    cfg_port=$(awk '/^network:/{in_net=1; next} /^[^[:space:]#]/{in_net=0} in_net && /^  port:[[:space:]]*/{sub(/^  port:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit}' "$cfg")
+    [ -n "$cfg_port" ] && port=$cfg_port
+fi
+if [ "${MODEL:-qwen38}" = qwen38 ]; then
+    for ((i = 1; i <= $#; i++)); do
+        case ${!i} in
+            --port=*) port=${!i#--port=} ;;
+            --port|-p)
+                j=$((i + 1))
+                [ "$j" -le $# ] || die "${!i} requires a port number"
+                port=${!j}
+                i=$j ;;
+        esac
+    done
+fi
+[[ $port =~ ^[1-9][0-9]*$ ]] && [ "$port" -le 65535 ] || die "invalid server port: $port"
 
 # A second server would load the model again and could exhaust Windows' memory before it noticed the port is taken
-if [[ $port =~ ^[0-9]+$ ]] && curl -fsS -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+if curl -fsS -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
     die "a server is already running on port $port; stop it with serve/stop_tabby.sh"
 fi
 
 # Windows commits a GB of its own memory for every GB allocated on the GPU (up to 16), on top of the server's RAM
 need=$(( 16 + gb )) limit='' free=''
 read -r limit free < <(win_commit) || true
-if [ -z "$free" ]; then
-    echo "run_wsl2.sh: warning: couldn't ask Windows how much memory is free (needs about $need GB)" >&2
+if ! [[ $limit =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]]; then
+    echo "run_wsl2.sh: couldn't read Windows' free commit memory (needs about $need GB)." >&2
+    [ "${ALLOW_LOW_MEMORY:-}" = 1 ] || die "stopped (ALLOW_LOW_MEMORY=1 starts anyway)"
 elif [ "$free" -lt "$need" ]; then
     echo "run_wsl2.sh: Windows has $free GB of its $limit GB memory limit free; this needs about $need GB." >&2
     echo "  Close other programs, run 'wsl --shutdown' in PowerShell, or enlarge the page file (docs/wsl2.md, Memory)." >&2

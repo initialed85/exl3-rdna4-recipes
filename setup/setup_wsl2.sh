@@ -118,8 +118,13 @@ stage_rocm() {
 stage_rocdxg() {
     say "librocdxg $ROCDXG_VER"
     if [ "$(dpkg-query -W -f '${db:Status-Abbrev}' rocdxg-roct 2>/dev/null | tr -d ' ')" = ii ]; then
-        echo "rocdxg-roct $(dpkg-query -W -f '${Version}' rocdxg-roct) is already installed"
-        return
+        local ver
+        ver=$(dpkg-query -W -f '${Version}' rocdxg-roct 2>/dev/null || true)
+        if [[ $ver == "$ROCDXG_VER" || $ver == "$ROCDXG_VER"-* ]]; then
+            echo "rocdxg-roct $ver is already installed"
+            return
+        fi
+        warn "rocdxg-roct $ver is installed, replacing with $ROCDXG_VER"
     fi
     local tmp; tmp=$(mktemp -d)
     curl -fL --connect-timeout 15 --retry 3 --retry-delay 2 -o "$tmp/rocdxg-roct.deb" \

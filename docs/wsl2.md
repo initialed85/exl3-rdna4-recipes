@@ -4,7 +4,7 @@
 
 Run **Qwen3.8-27B**, **Muse-Glimmer-1.5-30B** (`3.0 bpw`), and **Inkling 2 Mini** on a 16 GB RX 9070 XT under Windows 11 and WSL2. Because WSL2 has no `amdgpu` kernel driver or `/dev/kfd`, the [Linux container](../container/README.md) does not work here — ROCm instead bridges to the Windows Adrenalin driver through `/dev/dxg` and AMD's [librocdxg](https://github.com/ROCm/librocdxg).
 
-Verified end-to-end on Windows 11 with Ubuntu 22.04 and Ubuntu 24.04 (`WSL 3.0.5`, ROCm `7.2.1`, `librocdxg 1.2.0`, ExLlamaV3 `7c6c5b1f` + RDNA4 patches).
+Verified end-to-end on Windows 11 with Ubuntu 24.04 across all three profiles (`WSL 3.0.5`, ROCm `7.2.1`, `librocdxg 1.2.0`, ExLlamaV3 `7c6c5b1f` + RDNA4 patches), and on Ubuntu 22.04 for Qwen3.8-27B.
 
 ## Profiles
 
@@ -50,7 +50,7 @@ Requirements: current AMD Adrenalin driver on Windows 11, Ubuntu 22.04 or 24.04 
    serve/run_wsl2.sh            # or MODEL=glimmer / MODEL=inkling
    ```
 
-`setup/setup_wsl2.sh` runs nine resumable stages (`preflight rocm rocdxg verify venv torchfix build tabby models`). It prompts for `sudo` to install packages; if interrupted, rerun it to pick up cleanly without redoing finished stages.
+`setup/setup_wsl2.sh` runs nine stages (`preflight rocm rocdxg verify venv torchfix build tabby models`). It prompts for `sudo` to install packages. Rerunning it with no arguments walks all nine stages again (already-installed packages and completed downloads are quick to recheck), or you can pass specific stage names to resume from a single point (for example `setup/setup_wsl2.sh build tabby models`).
 
 The OpenAI-compatible API listens at `http://127.0.0.1:8096/v1` inside WSL and is forwarded to the same localhost address on Windows. The API key lives in `tabbyAPI/api_tokens.yml`. Stop the server with `serve/stop_tabby.sh`.
 
@@ -82,7 +82,7 @@ Stop the server (`serve/stop_tabby.sh`) before launching a game or other GPU-hea
 
 ## Benchmarks
 
-Captured on Windows 11 Pro (`10.0.26300`), Ryzen 7 9700X, 32 GB RAM (`58.9 GiB` total commit), RX 9070 XT (`15,125 MiB` free under WDDM), Adrenalin `32.0.32031.5009`, WSL `3.0.5.0` (kernel `6.18.58.1`), Ubuntu `24.04.5 LTS`, ROCm `7.2.1`, `librocdxg 1.2.0`, PyTorch `2.13.0+rocm7.2`, ExLlamaV3 `7c6c5b1f` + 6 RDNA4 patches. `bench/test_wmma_gemv.py` passed with `5.6e-06` worst relative error. Full logs and Jesse O'Brien's Ubuntu 22.04 measurements are in [notes/measurements.md](../notes/measurements.md#windows-11-wsl2-2026-12-20).
+Captured on Windows 11 Pro (`10.0.26300`), Ryzen 7 9700X, 32 GB RAM (`58.9 GiB` total commit), RX 9070 XT (`15,125 MiB` free under WDDM), Adrenalin `32.0.32031.5009`, WSL `3.0.5.0` (kernel `6.18.58.1`), Ubuntu `24.04.5 LTS`, ROCm `7.2.1`, `librocdxg 1.2.0`, PyTorch `2.13.0+rocm7.2`, ExLlamaV3 `7c6c5b1f` + 6 RDNA4 patches. `bench/test_wmma_gemv.py` passed with `5.6e-06` worst relative error. Measurement summaries for all three Ubuntu 24.04 profiles and Jesse O'Brien's Ubuntu 22.04 Qwen3.8 run are in [notes/measurements.md](../notes/measurements.md#windows-11-wsl2-2026-12-20).
 
 | Profile | Load / commit left | Decode (tok/s) | Prefill / recall |
 |:---|:---|---:|:---|
