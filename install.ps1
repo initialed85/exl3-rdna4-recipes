@@ -9,7 +9,7 @@
 #
 # Environment variables:
 #   MODEL     qwen38 (default), glimmer (3.0 bpw; alias: glimmer30), or inkling
-#   DISTRO    WSL distro name (default: existing Ubuntu-24.04 or Ubuntu-22.04, else Ubuntu-24.04)
+#   DISTRO    WSL distro name (default: existing Ubuntu-24.04, Ubuntu-22.04, or Ubuntu 22.04/24.04 "Ubuntu", else Ubuntu-24.04)
 #   NO_START  set to "1" to run setup without starting TabbyAPI afterwards
 #
 # Everything runs inside a single scriptblock so a truncated download runs nothing
@@ -99,8 +99,9 @@
 
     function Get-WslLines {
         param([string]$WslExe, [string[]]$Arguments)
+        $global:LASTEXITCODE = 1
         $raw = & $WslExe @Arguments 2>$null
-        $rc = $LASTEXITCODE
+        $rc = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 1 }
         $lines = New-Object System.Collections.Generic.List[string]
         foreach ($item in @($raw)) {
             if ($null -eq $item) { continue }
@@ -112,14 +113,12 @@
         return @{ ExitCode = $rc; Lines = $lines.ToArray() }
     }
 
-    function Invoke-WslBash {
+    function New-WslBashArgs {
         param(
-            [string]$WslExe,
             [string]$DistroName,
             [string]$ScriptText,
             [string[]]$ScriptArgs = @(),
-            [switch]$AsRoot,
-            [switch]$Capture
+            [switch]$AsRoot
         )
         $lf = $ScriptText -replace "`r`n", "`n"
         $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($lf))
@@ -130,30 +129,59 @@
             $list.Add('-u')
             $list.Add('root')
         }
-        $list.Add('--')
-        $list.Add('bash')
+        # Use --exec so wsl.exe execs /bin/bash directly without an extra default-shell pass
+        # that would prematurely expand $1/$b. Zero double quotes or backslashes so Windows
+        # PowerShell 5.1 and 7+ pass argv verbatim, while stdin stays attached to the live TTY.
+        $list.Add('--exec')
+        $list.Add('/bin/bash')
         $list.Add('-lc')
-        # Zero double quotes or backslashes so Windows PowerShell 5.1 and 7+ pass this verbatim,
-        # while stdin stays attached to the interactive TTY for sudo prompts.
         $list.Add('b=$1; shift; source <(base64 -d <<<$b)')
         $list.Add('exl3-install')
         $list.Add($b64)
         foreach ($arg in $ScriptArgs) {
             $list.Add($arg)
         }
-        $argArray = $list.ToArray()
-        if ($Capture) {
-            $out = & $WslExe @argArray 2>$null
-            $rc = $LASTEXITCODE
-            $lines = New-Object System.Collections.Generic.List[string]
-            foreach ($item in @($out)) {
-                if ($null -eq $item) { continue }
-                $lines.Add(($item.ToString() -replace '[\x00\uFEFF\r]', ''))
-            }
-            return @{ ExitCode = $rc; Lines = $lines.ToArray() }
+        return ,$list.ToArray()
+    }
+
+    function Invoke-WslBashCapture {
+        param(
+            [string]$WslExe,
+            [string]$DistroName,
+            [string]$ScriptText,
+            [string[]]$ScriptArgs = @(),
+            [switch]$AsRoot
+        )
+        $argArray = New-WslBashArgs -DistroName $DistroName -ScriptText $ScriptText -ScriptArgs $ScriptArgs -AsRoot:$AsRoot
+        $global:LASTEXITCODE = 1
+        $out = & $WslExe @argArray 2>$null
+        $rc = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 1 }
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($item in @($out)) {
+            if ($null -eq $item) { continue }
+            $lines.Add(($item.ToString() -replace '[\x00\uFEFF\r]', ''))
         }
+        return @{ ExitCode = $rc; Lines = $lines.ToArray() }
+    }
+
+    function Invoke-WslBashInteractive {
+        param(
+            [string]$WslExe,
+            [string]$DistroName,
+            [string]$ScriptText,
+            [string[]]$ScriptArgs = @(),
+            [switch]$AsRoot,
+            [ref]$ExitCode
+        )
+        # Emit nothing to PowerShell's pipeline so wsl.exe inherits the live Windows console TTY
+        # directly (stdout, stderr, and stdin for interactive sudo prompts and streaming logs).
+        $argArray = New-WslBashArgs -DistroName $DistroName -ScriptText $ScriptText -ScriptArgs $ScriptArgs -AsRoot:$AsRoot
+        $global:LASTEXITCODE = 1
         & $WslExe @argArray
-        return @{ ExitCode = $LASTEXITCODE; Lines = @() }
+        $rc = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 1 }
+        if ($null -ne $ExitCode) {
+            $ExitCode.Value = $rc
+        }
     }
 
     $hadWslUtf8 = Test-Path Env:WSL_UTF8
@@ -291,13 +319,32 @@
             Write-Host ($recWslConfig.TrimEnd()) -ForegroundColor Gray
             Write-Host ''
             if (Confirm-YesNo -Prompt "Write $wslConfigPath with these settings now?" -DefaultYes $true -NonInteractiveDefault $false) {
+                $fs = $null
                 try {
                     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-                    [System.IO.File]::WriteAllText($wslConfigPath, $recWslConfig, $utf8NoBom)
+                    $bytes = $utf8NoBom.GetBytes($recWslConfig)
+                    $fs = [System.IO.File]::Open(
+                        $wslConfigPath,
+                        [System.IO.FileMode]::CreateNew,
+                        [System.IO.FileAccess]::Write,
+                        [System.IO.FileShare]::None
+                    )
+                    $fs.Write($bytes, 0, $bytes.Length)
+                    $fs.Flush()
                     Write-Info "Wrote $wslConfigPath"
                     $wslConfigChanged = $true
+                } catch [System.IO.IOException] {
+                    if (Test-Path -LiteralPath $wslConfigPath) {
+                        Write-Warn "$wslConfigPath already exists (created concurrently); left untouched."
+                    } else {
+                        Write-Warn "Could not write ${wslConfigPath}: $($_.Exception.Message)"
+                    }
                 } catch {
                     Write-Warn "Could not write ${wslConfigPath}: $($_.Exception.Message)"
+                } finally {
+                    if ($null -ne $fs) {
+                        $fs.Dispose()
+                    }
                 }
             } else {
                 Write-Warn "Skipped writing $wslConfigPath. Without memory/swap/autoMemoryReclaim limits, WSL2 can exhaust Windows commit (docs/wsl2.md)."
@@ -342,7 +389,7 @@
 os_id=$(. /etc/os-release 2>/dev/null && printf '%s %s' "${ID:-}" "${VERSION_ID:-}" || true)
 printf '__EXL3__os_id=%s\n' "$os_id"
 '@
-            $probeRes = Invoke-WslBash -WslExe $wslExe -DistroName 'Ubuntu' -ScriptText $osProbe -Capture
+            $probeRes = Invoke-WslBashCapture -WslExe $wslExe -DistroName 'Ubuntu' -ScriptText $osProbe
             if ($probeRes.ExitCode -eq 0) {
                 foreach ($line in $probeRes.Lines) {
                     if ($line -match '^__EXL3__os_id=(ubuntu (22\.04|24\.04))$') {
@@ -394,6 +441,20 @@ printf '__EXL3__os_id=%s\n' "$os_id"
 
         $distroInstalled = ($null -ne $wslExe) -and ($installedDistros -ccontains $distro)
         if (-not $distroInstalled) {
+            if ($null -eq $wslExe) {
+                Write-Warn 'wsl.exe was not found on this system.'
+                Write-Host ''
+                Write-Host 'Install Windows Subsystem for Linux (WSL2) first:' -ForegroundColor Green
+                Write-Host '  1. Update Windows 11 via Windows Update, then install WSL from the Microsoft Store:'
+                Write-Host '     https://aka.ms/wslinstall' -ForegroundColor Cyan
+                Write-Host '     Or enable "Windows Subsystem for Linux" and "Virtual Machine Platform" in Windows Features:'
+                Write-Host '     OptionalFeatures.exe' -ForegroundColor Cyan
+                Write-Host '  2. Reboot Windows if prompted.'
+                Write-Host "  3. Install $distro (for example from the Microsoft Store), open it from the Start Menu to create your Linux user, then re-run:"
+                Write-Host "     $rerunCmd" -ForegroundColor Cyan
+                Stop-Install 'wsl.exe is not available on this system.' -Code 1
+            }
+
             $isAdmin = $false
             try {
                 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -403,18 +464,54 @@ printf '__EXL3__os_id=%s\n' "$os_id"
                 $isAdmin = $false
             }
 
-            if ($null -eq $wslExe) {
-                Write-Warn 'wsl.exe was not found on this system.'
-            } else {
-                Write-Info "WSL distro '$distro' is not installed yet."
-            }
+            Write-Info "WSL distro '$distro' is not installed yet."
 
-            if ($isAdmin -and ($null -ne $wslExe)) {
+            if ($isAdmin) {
                 Write-Step "Installing WSL2 + $distro (no automatic reboot)"
-                & $wslExe --install -d $distro
-                $installRc = $LASTEXITCODE
-                if ($installRc -ne 0) {
-                    Write-Warn "wsl --install -d $distro exited with code $installRc (this is normal if Windows enabled WSL features and requires a reboot)."
+                $wslHelpRes = Get-WslLines -WslExe $wslExe -Arguments @('--help')
+                $installArgs = @('--install', '-d', $distro)
+                if (($wslHelpRes.Lines -join "`n") -match '(?i)--no-launch\b') {
+                    $installArgs += '--no-launch'
+                }
+                $installLines = New-Object System.Collections.Generic.List[string]
+                $global:LASTEXITCODE = 1
+                & $wslExe @installArgs 2>&1 | ForEach-Object {
+                    if ($null -eq $_) { return }
+                    $clean = ($_.ToString() -replace '[\x00\uFEFF\r]', '')
+                    if (-not [string]::IsNullOrWhiteSpace($clean)) {
+                        Write-Host $clean
+                        $installLines.Add($clean)
+                    }
+                }
+                $installRc = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 1 }
+                $installOutput = ($installLines -join "`n")
+                $rebootExitCodes = @(
+                    3010,         # ERROR_SUCCESS_REBOOT_REQUIRED (0x00000BC2)
+                    -2147021886,  # HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED) (0x80070BC2)
+                    1641          # ERROR_SUCCESS_REBOOT_INITIATED (0x00000669)
+                )
+                $hasExplicitRebootCode = ($rebootExitCodes -contains $installRc) -or (
+                    $installOutput -match '(?i)\b(ERROR_SUCCESS_REBOOT_REQUIRED|WSL_E_REBOOT_REQUIRED|0x80070bc2)\b'
+                )
+                $hasRebootSuccessText = (
+                    $installOutput -match '(?i)(changes will not be effective until the system is rebooted|requested operation is successful.*reboot)'
+                ) -and (
+                    $installOutput -notmatch '(?i)(no distribution|not found|failed to|could not|unable to|invalid command line)'
+                )
+                $isRebootRequired = $hasExplicitRebootCode -or $hasRebootSuccessText
+
+                if ($installRc -ne 0 -and (-not $isRebootRequired)) {
+                    Write-Host ''
+                    Write-Warn "wsl --install -d $distro failed (exit code $installRc) - this is not a reboot-required status."
+                    Write-Info 'Check the error output above. Common causes:'
+                    Write-Info "  - Unknown distro name (run 'wsl --list --online' to see available names)."
+                    Write-Info '  - Network, proxy, or Microsoft Store download failure.'
+                    Write-Info '  - Hardware virtualization disabled in BIOS or Windows features unavailable.'
+                    Stop-Install "wsl --install -d $distro failed with exit code $installRc." -Code $installRc
+                }
+
+                if ($isRebootRequired) {
+                    Write-Info "WSL enabled required Windows features and requested a reboot (exit code $installRc)."
                 }
                 Write-Host ''
                 Write-Host 'Next steps:' -ForegroundColor Green
@@ -477,7 +574,8 @@ PY
         )
     else
         wsl_conf_systemd=$(awk '
-            { sub(/[#;].*/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
+            NR == 1 { sub(/^\357\273\277/, "") }
+            { sub(/\r$/, ""); sub(/[#;].*/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
             /^\[.*\]$/ { sec = tolower(substr($0, 2, length($0)-2)); gsub(/^[ \t]+|[ \t]+$/, "", sec); next }
             sec == "boot" && tolower($0) ~ /^systemd[ \t]*=/ {
                 val = tolower($0); sub(/^systemd[ \t]*=[ \t]*/, "", val); gsub(/[ \t]+$/, "", val)
@@ -494,7 +592,7 @@ printf '__EXL3__has_dxg=%s\n' "$has_dxg"
 printf '__EXL3__systemd_active=%s\n' "$systemd_active"
 printf '__EXL3__wsl_conf_systemd=%s\n' "$wsl_conf_systemd"
 '@
-        $probe = Invoke-WslBash -WslExe $wslExe -DistroName $distro -ScriptText $probeScript -Capture
+        $probe = Invoke-WslBashCapture -WslExe $wslExe -DistroName $distro -ScriptText $probeScript
         if ($probe.ExitCode -ne 0) {
             Stop-Install "Could not run commands in '$distro' (exit $($probe.ExitCode)). Open $distro from the Start Menu to finish first-run setup, or run 'wsl --update'."
         }
@@ -534,6 +632,15 @@ printf '__EXL3__wsl_conf_systemd=%s\n' "$wsl_conf_systemd"
             if (Confirm-YesNo -Prompt "Add [boot] systemd=true to /etc/wsl.conf in $distro now?" -DefaultYes $true -NonInteractiveDefault $false) {
                 $setWslConfScript = @'
 set -eu
+if [ -f /etc/wsl.conf ]; then
+    ts=$(date -u +%Y%m%dT%H%M%SZ)
+    bak="/etc/wsl.conf.bak.${ts}"
+    if [ -e "$bak" ]; then
+        bak="/etc/wsl.conf.bak.${ts}.$$"
+    fi
+    cp -p /etc/wsl.conf "$bak"
+    printf '__EXL3__backup=%s\n' "$bak"
+fi
 if command -v python3 >/dev/null 2>&1; then
     python3 - <<'PY'
 import os, pathlib, re
@@ -579,12 +686,77 @@ os.chmod(tmp, 0o644)
 os.replace(tmp, p)
 PY
 else
-    printf '\n[boot]\nsystemd=true\n' >> /etc/wsl.conf
+    tmp="/etc/wsl.conf.tmp.$$"
+    trap 'rm -f "$tmp"' EXIT
+    if [ -f /etc/wsl.conf ]; then
+        awk '
+            NR == 1 { sub(/^\357\273\277/, "") }
+            {
+                sub(/\r$/, "")
+                raw = $0
+                stripped = raw
+                sub(/[#;].*$/, "", stripped)
+                gsub(/^[ \t]+|[ \t]+$/, "", stripped)
+                if (stripped ~ /^\[[^]]+\]$/) {
+                    if (in_boot && !systemd_set) {
+                        print "systemd=true"
+                        systemd_set = 1
+                    }
+                    sec = tolower(substr(stripped, 2, length(stripped) - 2))
+                    gsub(/^[ \t]+|[ \t]+$/, "", sec)
+                    in_boot = (sec == "boot")
+                    if (in_boot) {
+                        boot_found = 1
+                    }
+                    print raw
+                    last_blank = 0
+                    next
+                }
+                if (in_boot && index(stripped, "=") > 0) {
+                    eq = index(stripped, "=")
+                    key = tolower(substr(stripped, 1, eq - 1))
+                    gsub(/^[ \t]+|[ \t]+$/, "", key)
+                    if (key == "systemd") {
+                        if (!systemd_set) {
+                            print "systemd=true"
+                            systemd_set = 1
+                            last_blank = 0
+                        }
+                        next
+                    }
+                }
+                print raw
+                last_blank = (raw ~ /^[ \t]*$/)
+            }
+            END {
+                if (in_boot && !systemd_set) {
+                    print "systemd=true"
+                    systemd_set = 1
+                }
+                if (!boot_found) {
+                    if (NR > 0 && !last_blank) {
+                        print ""
+                    }
+                    print "[boot]"
+                    print "systemd=true"
+                }
+            }
+        ' /etc/wsl.conf > "$tmp"
+    else
+        printf '[boot]\nsystemd=true\n' > "$tmp"
+    fi
+    chmod 0644 "$tmp"
+    mv -f "$tmp" /etc/wsl.conf
 fi
 '@
-                $upd = Invoke-WslBash -WslExe $wslExe -DistroName $distro -ScriptText $setWslConfScript -AsRoot -Capture
+                $upd = Invoke-WslBashCapture -WslExe $wslExe -DistroName $distro -ScriptText $setWslConfScript -AsRoot
                 if ($upd.ExitCode -ne 0) {
                     Stop-Install "Failed to update /etc/wsl.conf in $distro (exit $($upd.ExitCode))."
+                }
+                foreach ($uLine in $upd.Lines) {
+                    if ($uLine -match '^__EXL3__backup=(.+)$') {
+                        Write-Info "Backed up existing /etc/wsl.conf to $($Matches[1])."
+                    }
                 }
                 Write-Info "Updated /etc/wsl.conf in $distro with [boot] systemd=true."
                 $wslRestartNeeded = $true
@@ -618,9 +790,11 @@ fi
             }
             if (Confirm-YesNo -Prompt "Run 'wsl --shutdown' now and continue?" -DefaultYes $false -NonInteractiveDefault $false) {
                 Write-Info 'Running wsl --shutdown...'
+                $global:LASTEXITCODE = 1
                 & $wslExe --shutdown
-                if ($LASTEXITCODE -ne 0) {
-                    Stop-Install "wsl --shutdown failed with exit code $LASTEXITCODE."
+                $shutdownRc = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 1 }
+                if ($shutdownRc -ne 0) {
+                    Stop-Install "wsl --shutdown failed with exit code $shutdownRc." -Code $shutdownRc
                 }
                 Start-Sleep -Seconds 2
             } else {
@@ -660,38 +834,78 @@ if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
     fi
 fi
 
-if [ -d "$REPO_DIR/.git" ]; then
-    [ -f "$REPO_DIR/setup/setup_wsl2.sh" ] || {
-        echo "install.ps1: $REPO_DIR exists and does not look like exl3-rdna4-recipes" >&2
-        exit 1
-    }
-    echo "==> Checking $REPO_DIR"
-    if [ -n "$(git -C "$REPO_DIR" status --porcelain)" ]; then
-        echo "warning: $REPO_DIR has local changes; skipping git pull and using it as is" >&2
-    elif ! git -C "$REPO_DIR" pull --ff-only; then
-        echo "warning: could not fast-forward $REPO_DIR; using the existing checkout as is" >&2
-    fi
-elif [ -e "$REPO_DIR" ]; then
-    echo "install.ps1: $REPO_DIR exists and is not a git checkout of exl3-rdna4-recipes" >&2
+if [ -L "$REPO_DIR" ]; then
+    echo "install.ps1: refusing to run sudo setup from symlink $REPO_DIR." >&2
+    echo "Remove or inspect $REPO_DIR, then re-run install.ps1 (or run ./setup/setup_wsl2.sh manually after reviewing it)." >&2
     exit 1
+elif [ -e "$REPO_DIR" ]; then
+    if [ ! -d "$REPO_DIR/.git" ] || ! git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        echo "install.ps1: $REPO_DIR exists and is not a git checkout of exl3-rdna4-recipes." >&2
+        echo "Review, move, or remove $REPO_DIR, then re-run install.ps1 (or run ./setup/setup_wsl2.sh manually after reviewing it)." >&2
+        exit 1
+    fi
+    echo "==> Verifying existing $REPO_DIR before running sudo setup"
+    origin_url=$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)
+    case "$origin_url" in
+        'https://github.com/parth-thakre/exl3-rdna4-recipes'|'https://github.com/parth-thakre/exl3-rdna4-recipes.git'|'git@github.com:parth-thakre/exl3-rdna4-recipes'|'git@github.com:parth-thakre/exl3-rdna4-recipes.git')
+            ;;
+        *)
+            echo "install.ps1: refusing to run sudo setup from $REPO_DIR: origin remote is '${origin_url:-<none>}' (expected parth-thakre/exl3-rdna4-recipes)." >&2
+            echo "Inspect or move $REPO_DIR aside and re-run install.ps1, or review and run ./setup/setup_wsl2.sh manually." >&2
+            exit 1
+            ;;
+    esac
+    branch=$(git -C "$REPO_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+    if [ "$branch" != "main" ]; then
+        echo "install.ps1: refusing to run sudo setup from $REPO_DIR: current branch is '${branch:-<detached HEAD>}' (expected 'main')." >&2
+        echo "Switch to main ('git -C \"$REPO_DIR\" checkout main') and re-run install.ps1, or review and run ./setup/setup_wsl2.sh manually." >&2
+        exit 1
+    fi
+    if ! status_out=$(git -C "$REPO_DIR" status --porcelain); then
+        echo "install.ps1: failed to check git status in $REPO_DIR." >&2
+        exit 1
+    fi
+    if [ -n "$status_out" ]; then
+        echo "install.ps1: refusing to run sudo setup from $REPO_DIR: working tree has local or untracked changes." >&2
+        echo "Inspect with 'git -C \"$REPO_DIR\" status', stash/clean your changes and re-run install.ps1, or review and run ./setup/setup_wsl2.sh manually." >&2
+        exit 1
+    fi
+    if ! git -C "$REPO_DIR" pull --ff-only origin main; then
+        echo "install.ps1: refusing to run sudo setup from $REPO_DIR: 'git pull --ff-only origin main' failed." >&2
+        echo "Check network access or resolve your local git history, then re-run install.ps1 or review and run ./setup/setup_wsl2.sh manually." >&2
+        exit 1
+    fi
+    head_sha=$(git -C "$REPO_DIR" rev-parse HEAD)
+    fetch_sha=$(git -C "$REPO_DIR" rev-parse FETCH_HEAD)
+    if [ "$head_sha" != "$fetch_sha" ]; then
+        echo "install.ps1: refusing to run sudo setup from $REPO_DIR: local main ($head_sha) differs from origin/main ($fetch_sha)." >&2
+        echo "Align main with origin/main and re-run install.ps1, or review and run ./setup/setup_wsl2.sh manually." >&2
+        exit 1
+    fi
 else
     echo "==> Cloning $REPO_URL into $REPO_DIR"
-    git clone "$REPO_URL" "$REPO_DIR"
+    git clone --branch main "$REPO_URL" "$REPO_DIR"
 fi
+
+[ -f "$REPO_DIR/setup/setup_wsl2.sh" ] || {
+    echo "install.ps1: $REPO_DIR/setup/setup_wsl2.sh not found" >&2
+    exit 1
+}
 
 cd "$REPO_DIR"
 MODEL="$MODEL" ./setup/setup_wsl2.sh
 '@
-        $setupRes = Invoke-WslBash -WslExe $wslExe -DistroName $distro -ScriptText $setupScript -ScriptArgs @($model)
-        if ($setupRes.ExitCode -ne 0) {
+        $setupExitCode = 1
+        Invoke-WslBashInteractive -WslExe $wslExe -DistroName $distro -ScriptText $setupScript -ScriptArgs @($model) -ExitCode ([ref]$setupExitCode)
+        if ($setupExitCode -ne 0) {
             Write-Host ''
-            Write-Warn "Re-run the same command after fixing the issue above to resume from where setup stopped:"
+            Write-Warn 'Re-run the same command after fixing the issue above to resume from where setup stopped:'
             Write-Host "  $rerunCmd" -ForegroundColor Cyan
-            Stop-Install "setup/setup_wsl2.sh exited with code $($setupRes.ExitCode)." -Code $setupRes.ExitCode
+            Stop-Install "Setup inside $distro exited with code $setupExitCode." -Code $setupExitCode
         }
 
         # --- Launch TabbyAPI unless NO_START=1 ---
-        $wslStartCmd = "wsl -d $distro -- bash -lc 'cd ~/exl3-rdna4-recipes && MODEL=$model ./serve/run_wsl2.sh'"
+        $wslStartCmd = "wsl -d $distro --exec /bin/bash -lc 'cd ~/exl3-rdna4-recipes && MODEL=$model ./serve/run_wsl2.sh'"
         if ($noStart) {
             Write-Step 'Setup complete (NO_START=1)'
             Write-Host 'Start TabbyAPI from PowerShell:' -ForegroundColor Green
@@ -715,21 +929,22 @@ MODEL=$1
 cd "$HOME/exl3-rdna4-recipes"
 exec env MODEL="$MODEL" ./serve/run_wsl2.sh
 '@
-        $serveRes = Invoke-WslBash -WslExe $wslExe -DistroName $distro -ScriptText $serveScript -ScriptArgs @($model)
-        if ($serveRes.ExitCode -eq 130) {
+        $serveExitCode = 1
+        Invoke-WslBashInteractive -WslExe $wslExe -DistroName $distro -ScriptText $serveScript -ScriptArgs @($model) -ExitCode ([ref]$serveExitCode)
+        if ($serveExitCode -eq 130) {
             Write-Host ''
             Write-Info 'TabbyAPI stopped.'
             Stop-Install -Code 0
         }
-        if ($serveRes.ExitCode -ne 0) {
+        if ($serveExitCode -ne 0) {
             Write-Host ''
-            Write-Warn "TabbyAPI exited with code $($serveRes.ExitCode). Setup is complete; start again later with:"
+            Write-Warn "TabbyAPI exited with code $serveExitCode. Setup is complete; start again later with:"
             Write-Host "  $wslStartCmd" -ForegroundColor Cyan
             Write-Info 'API endpoint: http://127.0.0.1:8096/v1  |  API key: ~/exl3-rdna4-recipes/tabbyAPI/api_tokens.yml'
-            Stop-Install -Code $serveRes.ExitCode
+            Stop-Install -Code $serveExitCode
         }
     } catch [System.OperationCanceledException] {
-        if ($_.Exception.Message -match '^__EXL3_STOP__:(\d+)$') {
+        if ($_.Exception.Message -match '^__EXL3_STOP__:(-?\d+)$') {
             $exitCode = [int]$Matches[1]
         } else {
             throw
