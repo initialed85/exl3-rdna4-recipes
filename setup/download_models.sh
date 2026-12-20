@@ -22,6 +22,12 @@
 #   setup/download_models.sh inkling-draft       the Inkling DFlash2 drafter only (our requant of inco.ai's, on Hugging Face)
 #   setup/download_models.sh inkling-draft-bf16  inco.ai's bf16 drafter, to make the 8.0 bpw one yourself
 #                                                (setup/requant_draft.sh inkling)
+#   setup/download_models.sh glimmer    Muse-Glimmer-1.5-30B EXL3 3.0 bpw (Honkware's mul1 quant, 14.6 GB: 6-bit head and
+#                                       vision tower) + aktor-lab's ~4.0 bpw mixed DFlash2 drafter (1.71 GB, into
+#                                       DRAFT_DIR); ~16.3 GB in all (alias: glimmer30)
+#   setup/download_models.sh glimmer35  Muse-Glimmer-1.5-30B EXL3 3.5 bpw (16.2 GB) + the same drafter; ~17.9 GB in all
+#   setup/download_models.sh glimmer-main / glimmer35-main  the 3.0 / 3.5 bpw main model only (for DRAFT=none)
+#   setup/download_models.sh glimmer-draft  the Muse-Glimmer DFlash2 drafter only
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MODELS_DIR=${MODELS_DIR:-models}
@@ -119,6 +125,24 @@ qwen4_draft() {
     # license file or tag, so this recipe doesn't redistribute a requant: setup/requant_draft.sh qwen4 converts it locally
     fetch RadixArk/Qwen4-35B-A3B-Dflash2 cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 "$DRAFT_DIR/Qwen4-35B-A3B-DFlash2-bf16"
 }
+glimmer() {
+    # Honkware's EXL3 quants of meta-models/Muse-Glimmer-1.5-30B (Apache-2.0; mul1 codebook, 6-bit head and vision
+    # tower), pinned to the published commit. To switch quants, give the folder a new name so shards never mix, then
+    # change model_name in serve/config.glimmer.yml and container/config.glimmer.yml (or QUANT=3.5 in
+    # serve/run_tabby_glimmer.sh) and the folders and revisions container/run.sh and container/entrypoint.sh check.
+    fetch Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw ab2610e8553211207256fc22ae30fffcf078424b \
+        "$MODELS_DIR/Muse-Glimmer-1.5-30B-EXL3-3.0bpw"
+}
+glimmer35() {
+    fetch Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw fc30e5bec0d2a1a20648b60570e688f458f107f2 \
+        "$MODELS_DIR/Muse-Glimmer-1.5-30B-EXL3-3.5bpw"
+}
+glimmer_draft() {
+    # aktor-lab's calibrated EXL3 quant (k/v 6, fc and q/o 5, up 4, gate/down 3.5 bits: 3.99 bpw, 6-bit head) of the
+    # DFlash2 drafter meta-models/Muse-Glimmer-1.5-30B-assistant (Apache-2.0), pinned to the published commit
+    fetch aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed 8412b274ab5db8d7e8ef2603a87ad240fed26adb \
+        "$DRAFT_DIR/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed"
+}
 
 case ${1:-default} in
     default | qwen4) qwen4; qwen4_draft ;;
@@ -134,6 +158,11 @@ case ${1:-default} in
     inkling)    inkling; inkling_draft ;;
     inkling-draft) inkling_draft ;;
     inkling-draft-bf16) inkling_draft_bf16 ;;
-    *) echo "usage: $0 [qwen4|qwen4-main|qwen4-draft|qwen38|qwen|main|draft|3.0bpw-plain|draft-bf16|draft-mia|2.5bpw|inkling|inkling-draft|inkling-draft-bf16]" >&2
+    glimmer | glimmer30) glimmer; glimmer_draft ;;
+    glimmer35)  glimmer35; glimmer_draft ;;
+    glimmer-main) glimmer ;;
+    glimmer35-main) glimmer35 ;;
+    glimmer-draft) glimmer_draft ;;
+    *) echo "usage: $0 [qwen4|qwen4-main|qwen4-draft|qwen38|qwen|main|draft|3.0bpw-plain|draft-bf16|draft-mia|2.5bpw|inkling|inkling-draft|inkling-draft-bf16|glimmer|glimmer30|glimmer35|glimmer-main|glimmer35-main|glimmer-draft]" >&2
        exit 2 ;;
 esac

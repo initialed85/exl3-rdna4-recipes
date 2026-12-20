@@ -10,6 +10,7 @@ The detail behind the main [`README.md`](../README.md): how each profile and pat
 - [Recommended request settings](#recommended-request-settings)
 - [Results](#results)
   - [RDNA4 WMMA comparison](#rdna4-wmma-comparison)
+  - [Muse-Glimmer-1.5-30B (2026-12-19)](#muse-glimmer-15-30b-2026-12-19)
   - [Qwen4-35B-A3B (2026-12-04)](#qwen4-35b-a3b-2026-12-04)
   - [Inkling 2 Mini (2026-12-03)](#inkling-2-mini-2026-12-03)
   - [Current base (since 2026-10-12)](#current-base-since-2026-10-12)
@@ -145,7 +146,7 @@ Diamond questions it scored 88.4% against 82.8% for `medium` on the same build, 
 ## Results
 
 All measurements use the same RX 9070 XT. The original Qwen3.8 tests ran on 5–13 October 2026 with the scripts in `bench/`.
-Later sections identify the builds used for the port checks, Inkling 2 Mini, Qwen4 and the separate WMMA comparison.
+Later sections identify the builds used for the port checks, Muse-Glimmer-1.5, Inkling 2 Mini, Qwen4 and the separate WMMA comparison.
 
 The original Qwen3.8 results use turboderp's plain 3.0 bpw quant except in "Current base", "Self-calibrated 3.0 bpw"
 and the rows marked SC H4. SC H4 is the Qwen3.8 default and ran about 3% slower on greedy code.
@@ -174,10 +175,75 @@ This comparison tests plain ExLlamaV3 `dev` at `7c6c5b1f` against the 6-commit R
 | With the `pre_scale` fix | 25.90 | 36.34 |
 | Full RDNA4 WMMA with half-integer `mul1` | 83.20 (4.82×) | 118.81 (4.27×) |
 
-Gains compare each run against plain upstream at the same batch size. We benchmarked Muse-Glimmer separately from the [launcher profiles](../README.md#profiles) for Qwen4, Qwen3.8 and Inkling.
+Gains compare each run against plain upstream at the same batch size. This Muse-Glimmer A/B loads the model directly in ExLlamaV3; the TabbyAPI runs of the shipped `serve/run_tabby_glimmer.sh` profile are under [Muse-Glimmer-1.5-30B (2026-12-19)](#muse-glimmer-15-30b-2026-12-19). The `pre_scale` row is `0005` alone (+77% relative DFlash2 acceptance, 1.50×); the full row adds `0003`'s half-integer WMMA multi-row GEMV, which made the 16-row verify step 3.30× faster on this 3.5 bpw quant.
 
 - **`EXL3_DFLASH2_HOST_CB=1` (upstream default `2d8a9cd6`, exported in `setup/env.sh`):** 100% bit-exact selector parity (`pred_eq=True`, `succ_eq=True`, `walk_eq=True`, `conf_diff=0`) against `0` on both Qwen4 (`-244 MiB` VRAM, `21.93` vs `22.35 ms/step` at `bs=1`) and Muse-Glimmer-1.5 (`-197 MiB` VRAM).
 - **Live TabbyAPI `993867f` smoke test (`7c6c5b1f` + `53b2b117`, Qwen4 256k Q4 KV, 4 slots, `SPLIT=128`, vision offloaded, DFlash2 BF16):** ready in `15.04 s` (model load `10.9 s`) at `14,170.5 MiB` card VRAM (`~2.1 GiB` headroom), **`179.9 tok/s`** decode at default `reasoning_effort="high"` (`55.8%` DFlash2 accept, cleanly separated `reasoning_content`/`content`), and **`134.5 tok/s`** decode (`316.7 tok/s` prefill, exact answer `391`) with the OpenAI `medium` → `high` alias.
+
+### Muse-Glimmer-1.5-30B (2026-12-19)
+
+Full TabbyAPI benchmark sweep of `serve/run_tabby_glimmer.sh` (`serve/config.glimmer.yml`) across both quants on the
+dedicated RX 9070 XT (`57.1 MiB` idle, ROCm 7.2, 32 GB host RAM) from the [RDNA4 WMMA comparison](#rdna4-wmma-comparison).
+The `2026-12-19` TabbyAPI sweep ran on ExLlamaV3 `40631551` + our RDNA4 stack (`d883cfb8`, verified zero patch diff vs
+the `53b2b117` rebase onto `7c6c5b1f`); the direct ExLlamaV3 `7c6c5b1f` vs `53b2b117` A/B and `EXL3_DFLASH2_HOST_CB=1`
+parity checks ran the next day and are recorded above. Every run logged `0` HIP allocator retries.
+
+Muse-Glimmer-1.5-30B (Meta Superintelligence Labs, `meta-models/Muse-Glimmer-1.5-30B`, Apache-2.0) is a dense 30B
+multimodal reasoning model: 52 layers in a 3:1 local/global pattern (39 layers with a 2,048-token sliding window, 13
+global), 32 query and 2 KV heads (dim 128), and a 202,048-token vocabulary. Its target `lm_head` applies
+`pre_scale = 0.196116` (`output_multiplier`) and `softcap = 20`, which patch `0005` handles for DFlash2. Pinned
+Apache-2.0 weights (verified byte-identical in model weight size & `bq_quality.json` against the benchmarked local copies):
+
+| Profile | Repository & revision | Size | Quantization |
+|:---|:---|---:|:---|
+| 3.0 bpw | `Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw` (`ab2610e`) | 14.63 GB | `mul1`, 416 LM linears at 3.0 bpw; 6-bit head & vision tower |
+| 3.5 bpw | `Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw` (`fc30e5b`) | 16.20 GB | `mul1`, 416 LM linears at 3.5 bpw (half-integer); 6-bit head & vision tower |
+| DFlash2 drafter | `aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed` (`8412b27`) | 1.71 GB | `mul1`, 3.99 bpw mixed (k/v 6, fc/q/o 5, up 4, gate/down 3.5), 6-bit head; 5 layers, block 16 |
+
+Total disk with drafter: `16.34 GB` (`3.0 bpw`) and `17.91 GB` (`3.5 bpw`). Honkware wiki2 quality (`10 × 2,048` tokens,
+FP16 PPL `6.04`): `3.0 bpw` mean KL `0.0491`, PPL `6.25` (`+3.52%`); `3.5 bpw` mean KL `0.0253`, PPL `6.13` (`+1.58%`).
+
+Shared config: `cache_mode: Q4`, `max_batch_size: 2`, `gpu_split_auto: true`, `autosplit_reserve: [512]`,
+`vision: true` + `vision_offload: true`, `reasoning: true`, `tool_format: muse_glimmer`, DFlash2 (`draft_mode: model`,
+`draft_cache_mode: Q4`, `draft_num_tokens: 15`, `draft_max_rows: 16`), `sysmem_recurrent_cache: 4096`.
+`3.0 bpw` uses `max_seq_len: 261888`, `cache_size: 262144`, `chunk_size: 2048`; `3.5 bpw` (`QUANT=3.5`) uses
+`max_seq_len: 130816`, `cache_size: 131072`, `chunk_size: 1024`. No-draft rows ran `DRAFT=none`.
+
+Coding runs at `xhigh` ran to natural stop; `low` rows repeat the coding suite at `reasoning_effort: low`. Two-slot
+totals report aggregate wall tok/s with per-slot server rates in parentheses:
+
+| Metric | 3.0 bpw · 256k | 3.5 bpw · 128k |
+|:---|:---|:---|
+| Load | 9.0–9.5 s; `15,102 MiB` card (`14,898 MiB` proc) | 9.5–10.0 s; `15,150 MiB` card (`14,946 MiB` proc) |
+| Peak card VRAM | `16,243 MiB` at 248k needle; `15,590 MiB` during `low` code runs | `15,905 MiB` at 124k needle; `15,647 MiB` during `xhigh` code runs |
+| Solo code, DFlash2 (`xhigh`) | **128.2 tok/s** mean (`120.1–143.3`, `30.6%` accept) | **126.8 tok/s** mean (`111.8–137.2`, `30.2%` accept) |
+| Solo code, `DRAFT=none` (`xhigh`) | 43.6 tok/s (DFlash2 **2.94×**) | 38.7 tok/s (DFlash2 **3.28×**) |
+| 2 concurrent slots, DFlash2 (`xhigh`) | **207.5 tok/s** (`113.8` + `108.5`) | **197.9 tok/s** (`123.2` + `103.6`) |
+| 2 concurrent slots, `DRAFT=none` (`xhigh`) | 64.9 tok/s (DFlash2 **3.20×**) | 64.2 tok/s (DFlash2 **3.08×**) |
+| Solo code, DFlash2 (`low`) | **133.7 tok/s** mean (`100.8–155.2`, `31.1%` accept) | **126.6 tok/s** mean (`109.3–144.3`, `29.9%` accept) |
+| 2 concurrent slots, DFlash2 (`low`) | **209.7 tok/s** (`115.8` + `108.7`) | **192.5 tok/s** (`102.2` + `99.5`) |
+| Sampled essay (`T=0.7`) / story (`T=0.8`), `xhigh` | 53.5 (`9.2%` accept) / 106.2 (`24.9%`) tok/s | 50.8 (`8.5%`) / 114.3 (`27.4%`) tok/s |
+| HIP allocator retries | 0 | 0 |
+
+Fresh needle recall (verbatim at every depth — `4/4` on 3.0 bpw, `3/3` on 3.5 bpw; prefill / decode):
+
+| Depth | 3.0 bpw | 3.5 bpw |
+|:---|:---|:---|
+| 32k | 2,133.3 / 166.0 tok/s | 1,874.4 / 134.3 tok/s |
+| 64k | 1,923.2 / 163.1 tok/s | 1,755.7 / 133.0 tok/s |
+| 124k (`126.9k` tok) | 1,616.9 / 128.5 tok/s | 1,465.3 / 113.2 tok/s |
+| 248k (`253.9k` tok) | 1,222.8 / 100.7 tok/s | — |
+
+Feature verification:
+
+- **Tool calling (`tool_format: muse_glimmer`):** `get_weather` passed on both quants.
+- **Vision (`vision_offload: true`):** passed on both (`3.0 bpw`: `104.8` decode / `322.9` prefill tok/s; `3.5 bpw`: `94.3` decode / `843.3` prefill tok/s; recalled shapes and `DNA4`).
+- **Reasoning effort (`low` / `medium` / `high` / `xhigh`):** all four passed on both quants (`3.0 bpw`: `140.2` / `123.2` / `146.2` / `122.9` tok/s; `3.5 bpw`: `176.2` / `144.2` / `149.6` / `139.2` tok/s).
+
+`EXL3_DFLASH2_HOST_CB=1` (exported by `setup/env.sh`, upstream default since `2d8a9cd6`) moves DFlash2 selector
+codebooks to pinned host RAM for an extra `197 MiB` VRAM savings on Muse-Glimmer with bit-exact parity. Neither quant
+was tested alongside a desktop compositor (`3.0 bpw` at 248k peaked `61 MiB` under `16,304 MiB`; `3.5 bpw` at 124k left
+`399 MiB`).
 
 ### Qwen4-35B-A3B (2026-12-04)
 
@@ -1557,13 +1623,14 @@ projections at ~25%. A token takes ~1,250-1,450 kernel launches.
 ```
 install.sh, triage.sh
            one-line container installer; diagnostic collector for troubleshooting
-container/ Dockerfile, entrypoint.sh, run.sh, config.yml, config.inkling.yml, config.qwen4.yml, README.md (all three models)
+container/ Dockerfile, entrypoint.sh, run.sh, config.yml, config.inkling.yml, config.qwen4.yml, config.glimmer.yml,
+           README.md (all four models)
 setup/     versions.sh (pinned commits and patch files), lib.sh, rocm.sh, gpu_check.sh, fetch_deps.sh,
            make_venv.sh, requirements*.txt, build_exllamav3.sh, install_tabby.sh, download_models.sh,
            requant_draft.sh, env.sh, regen_patches.sh
-serve/     run_tabby.sh, run_tabby_inkling.sh, run_tabby_qwen4.sh, run_tabby_long.sh, run_tabby_xl.sh, stop_tabby.sh,
-           config.example.yml, config.inkling.yml, config.qwen4.yml, templates/ (qwen4-effort-aliases.jinja),
-           open-webui.md
+serve/     run_tabby.sh, run_tabby_inkling.sh, run_tabby_qwen4.sh, run_tabby_glimmer.sh, run_tabby_long.sh,
+           run_tabby_xl.sh, stop_tabby.sh, config.example.yml, config.inkling.yml, config.qwen4.yml, config.glimmer.yml,
+           templates/ (qwen4-effort-aliases.jinja), open-webui.md
 patches/   exllamav3-rdna4.patch, features/ (the same as 17 commits), previous/ (0662fac base and PR #423)
 bench/     speed, context, batching, GPQA and kernel tests (bench/README.md)
 kernels/   standalone HIP experiments: WMMA layout probe, HIP graph repro, hand-written attention

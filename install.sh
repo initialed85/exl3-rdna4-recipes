@@ -7,6 +7,8 @@
 #   curl -fsSL .../install.sh | CTX=1m bash          Qwen4-35B-A3B native 1M context preset (1024k, BATCH=1, SPLIT=240, VISION=0)
 #   curl -fsSL .../install.sh | MODEL=qwen38 bash    Qwen3.8-27B (~14.3 GB, 16 GB RAM; alias: MODEL=qwen)
 #   curl -fsSL .../install.sh | MODEL=inkling bash   Inkling 2 Mini (~13.3 GB, 16 GB RAM, 128k)
+#   curl -fsSL .../install.sh | MODEL=glimmer bash   Muse-Glimmer-1.5-30B 3.0 bpw (~16.3 GB, 16 GB RAM, 256k; alias: MODEL=glimmer30)
+#   curl -fsSL .../install.sh | MODEL=glimmer35 bash  Muse-Glimmer-1.5-30B 3.5 bpw (~17.9 GB, 16 GB RAM, 128k)
 #   curl -fsSL .../install.sh | SPLIT=160 bash       environment and arguments go to container/run.sh
 #
 # Rerun it to update the recipe and start the server again. Needs Docker or Podman, curl, and git or tar.

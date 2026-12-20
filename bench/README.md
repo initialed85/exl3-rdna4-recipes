@@ -15,6 +15,7 @@ Choose the directory matching the loaded model before [comparing results](../not
 | Qwen4-35B-A3B | `export MODEL_DIR=models/Qwen4-35B-A3B-EXL3-3.65bpw` |
 | Qwen3.8-27B | `export MODEL_DIR=models/Qwen3.8-27B-EXL3-SC3.0bpw-H4` |
 | Inkling 2 Mini | `export MODEL_DIR=models/Inkling-2-Mini-EXL3-3.6bpw` |
+| Muse-Glimmer-1.5-30B | `export MODEL_DIR=models/Muse-Glimmer-1.5-30B-EXL3-3.0bpw` (`-3.5bpw` with `QUANT=3.5`) |
 
 | Script | What it does |
 |---|---|

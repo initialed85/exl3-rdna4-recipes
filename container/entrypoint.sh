@@ -12,9 +12,13 @@
 #   inkling          Inkling 2 Mini with the DFlash2 drafter (container/config.inkling.yml over config.yml, through
 #                    serve/run_tabby_inkling.sh); CTX=<n>k, BATCH=<n> and DRAFT=mtp change it, and TabbyAPI arguments
 #                    are refused
+#   glimmer          Muse-Glimmer-1.5-30B 3.0 bpw (256k) with aktor-lab's DFlash2 drafter (container/config.glimmer.yml
+#                    over config.yml, through serve/run_tabby_glimmer.sh; alias glimmer30); glimmer35 is the 3.5 bpw
+#                    quant at 128k (QUANT=3.5). CTX=<n>k, BATCH=<n>, DRAFT=none|dflash2 and VISION=0|1 change them,
+#                    and TabbyAPI arguments are refused
 # Defaults: models in /models, port 8096, no API key (the container is meant to sit behind a gateway or a port
 # published on 127.0.0.1 only).
-#   entrypoint.sh download [qwen4|qwen4-main|qwen38|qwen|inkling]
+#   entrypoint.sh download [qwen4|qwen4-main|qwen38|qwen|inkling|glimmer|glimmer-main|glimmer35|glimmer35-main]
 #                                            download the model(s) into /models instead (mount it writable;
 #                                            defaults to $MODEL, i.e. qwen4; container/run.sh does this)
 set -euo pipefail
@@ -23,12 +27,17 @@ M=${EXL3_MODELS:-/models}
 MODEL_RAW=${MODEL:-qwen4}
 MODEL=$MODEL_RAW
 [ "$MODEL" = qwen38 ] && MODEL=qwen
-case $MODEL in qwen4|qwen|inkling) ;; *) echo "entrypoint: MODEL should be qwen4, qwen38 (or qwen) or inkling, not $MODEL_RAW" >&2; exit 2 ;; esac
-# Qwen4's settings, refused elsewhere rather than silently ignored
+[ "$MODEL" = glimmer30 ] && MODEL=glimmer
+case $MODEL in qwen4|qwen|inkling|glimmer|glimmer35) ;; *) echo "entrypoint: MODEL should be qwen4, qwen38 (or qwen), inkling, glimmer or glimmer35, not $MODEL_RAW" >&2; exit 2 ;; esac
+# Qwen4's settings, refused elsewhere rather than silently ignored (VISION also applies to Muse-Glimmer)
 if [ "$MODEL" != qwen4 ]; then
-    for v in SPLIT NGRAM_RAM PINNED VISION; do
+    for v in SPLIT NGRAM_RAM PINNED; do
         [ -z "${!v:-}" ] || { echo "entrypoint: $v only applies to MODEL=qwen4, not MODEL=$MODEL_RAW" >&2; exit 2; }
     done
+    case $MODEL in
+        glimmer | glimmer35) ;;
+        *) [ -z "${VISION:-}" ] || { echo "entrypoint: VISION only applies to MODEL=qwen4, glimmer or glimmer35, not MODEL=$MODEL_RAW" >&2; exit 2; } ;;
+    esac
 fi
 if [ "${1:-}" = download ]; then
     export PATH="/opt/recipe/.venv/bin:$PATH"
@@ -37,7 +46,9 @@ if [ "${1:-}" = download ]; then
         qwen4-main) exec env MODELS_DIR="$M" DRAFT_DIR="$M/draft" setup/download_models.sh qwen4-main ;;
         qwen|qwen38) exec env MODELS_DIR="$M" DRAFT_DIR="$M/draft" setup/download_models.sh qwen38 ;;
         inkling) exec env MODELS_DIR="$M" DRAFT_DIR="$M/draft" setup/download_models.sh inkling ;;
-        *) echo "entrypoint: download qwen4, download qwen4-main, download qwen38 (or qwen) or download inkling, not download $2" >&2; exit 2 ;;
+        glimmer|glimmer30|glimmer-main|glimmer35|glimmer35-main)
+            exec env MODELS_DIR="$M" DRAFT_DIR="$M/draft" setup/download_models.sh "${2:-$MODEL}" ;;
+        *) echo "entrypoint: download qwen4, qwen4-main, qwen38 (or qwen), inkling, glimmer, glimmer-main, glimmer35 or glimmer35-main, not download $2" >&2; exit 2 ;;
     esac
 fi
 # models_config FILE NAME: prints FILE, a profile's config, which loads the models from /models; with EXL3_MODELS
@@ -69,6 +80,24 @@ if [ "$MODEL" = inkling ]; then
     fi
     cfg=$(models_config /opt/recipe/container/config.inkling.yml inkling)
     exec env INKLING_CONFIG="$cfg" serve/run_tabby_inkling.sh "$@"
+fi
+if [ "$MODEL" = glimmer ] || [ "$MODEL" = glimmer35 ]; then
+    # Both profiles share container/config.glimmer.yml (3.0 bpw); glimmer35 selects the 3.5 bpw quant at 128k through
+    # QUANT=3.5, which this sets either way so a QUANT passed into the container can't contradict MODEL
+    q=3.0; [ "$MODEL" = glimmer35 ] && q=3.5
+    missing=()
+    for d in "Muse-Glimmer-1.5-30B-EXL3-${q}bpw" draft/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed; do
+        # (DRAFT=none needs no drafter)
+        [ "$d" != "${d#draft/}" ] && [ "${DRAFT:-}" = none ] && continue
+        [ -f "$M/$d/config.json" ] || missing+=("$d")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        echo "entrypoint: missing in $M: ${missing[*]}" >&2
+        echo "  Mount a directory with the models at $M (container/README.md has the download commands)." >&2
+        exit 1
+    fi
+    cfg=$(models_config /opt/recipe/container/config.glimmer.yml glimmer)
+    exec env GLIMMER_CONFIG="$cfg" QUANT="$q" serve/run_tabby_glimmer.sh "$@"
 fi
 if [ "$MODEL" = qwen4 ]; then
     # config.json for the weights, the n-gram embedding table, which is read from disk while serving, and the drafter

@@ -11,6 +11,8 @@ tower in system RAM and support tool calls.
 
 The two decode columns show how fast the model generated code with greedy decoding, first on one request and then across three concurrent requests.
 
+**Muse-Glimmer-1.5-30B** also fits in 16 GB of system RAM (all weights + Q4 KV sit in VRAM, with only the vision encoder in host RAM) and gives you a dense 30B coding/vision model with 256k context at 3.0 bpw or 128k at 3.5 bpw on a dedicated GPU — see [docs/glimmer.md](glimmer.md).
+
 ## Set up once
 
 **Docker or Podman.** Replace `| bash` in the [installer command](../README.md#container-no-host-rocm-or-python-needed) with `| MODEL=qwen38 bash`

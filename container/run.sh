@@ -1,5 +1,6 @@
 #!/bin/bash
-# Serve Qwen4-35B-A3B (default), Qwen3.8-27B or Inkling 2 Mini with this recipe's container on any Linux with an RX 9070 / 9070 XT.
+# Serve Qwen4-35B-A3B (default), Qwen3.8-27B, Inkling 2 Mini or Muse-Glimmer-1.5-30B with this recipe's container on
+# any Linux with an RX 9070 / 9070 XT.
 # Needs Docker or Podman and the amdgpu kernel driver (in every current distro kernel), not ROCm or Python.
 #
 #   container/run.sh                download Qwen4-35B-A3B on first use (~39.6 GB, 256k shared context, 4 slots), then
@@ -9,14 +10,17 @@
 #   SPLIT=160 container/run.sh      Qwen4 next to a desktop (~1.9 GB VRAM held): 32 more experts per layer on CPU
 #   MODEL=qwen38 container/run.sh   Qwen3.8-27B instead (~14.3 GB, 16 GB RAM, 96k default / CTX=128k; alias: MODEL=qwen)
 #   MODEL=inkling container/run.sh  Inkling 2 Mini instead (~13.3 GB, 16 GB RAM, 128k context; CTX works the same)
+#   MODEL=glimmer container/run.sh  Muse-Glimmer-1.5-30B 3.0 bpw instead (~16.3 GB, 16 GB RAM, 256k, 2 slots; alias:
+#                                   MODEL=glimmer30); MODEL=glimmer35 for 3.5 bpw (~17.9 GB, 128k, higher precision)
 #   container/run.sh logs           follow the server log
 #   container/run.sh stop
 #
-# Environment: MODEL (qwen4, qwen38/qwen or inkling, default qwen4), CTX (context; default the config's 256k for qwen4
-# with CTX=1m for the native 1M preset, 96k for qwen38, 128k for inkling), BATCH (requests decoded together; default 4
-# for qwen4, 3 for qwen38/inkling), VISION=0|1 (Qwen4: vision tower on/off, default 1, off in CTX=1m), DRAFT=mtp
-# (Qwen4 and Inkling: the model's own MTP head instead of the DFlash2 drafter; Inkling next to a light desktop:
-# BATCH=1 CTX=64k or DRAFT=mtp BATCH=1), DRAFT=none (Qwen4: no drafting), SPLIT (Qwen4: experts per layer kept on the
+# Environment: MODEL (qwen4, qwen38/qwen, inkling, glimmer/glimmer30 or glimmer35, default qwen4), CTX (context; default
+# the config's 256k for qwen4 with CTX=1m for the native 1M preset, 96k for qwen38, 128k for inkling and glimmer35, 256k
+# for glimmer), BATCH (requests decoded together; default 4 for qwen4, 3 for qwen38/inkling, 2 for glimmer/glimmer35),
+# VISION=0|1 (Qwen4 and Muse-Glimmer: vision tower on/off, default 1, off in CTX=1m), DRAFT=mtp (Qwen4 and Inkling:
+# the model's own MTP head instead of the DFlash2 drafter; Inkling next to a light desktop: BATCH=1 CTX=64k or
+# DRAFT=mtp BATCH=1), DRAFT=none (Qwen4 and Muse-Glimmer: no drafting), SPLIT (Qwen4: experts per layer kept on the
 # CPU, 0-255, default 128, 240 in CTX=1m), NGRAM_RAM=1 (Qwen4: load the n-gram table into system RAM instead of reading
 # it from disk; needs 48-64 GB RAM), PINNED=1 (Qwen4: pinned host arena on bare-metal hosts; default 0 uses
 # MADV_HUGEPAGE hugepages, faster coding decode on stock kernels and container-safe), IMAGE (default below),
@@ -34,10 +38,11 @@ PORT=${PORT:-8096}
 MODEL_RAW=${MODEL:-qwen4}
 MODEL=$MODEL_RAW
 [ "$MODEL" = qwen38 ] && MODEL=qwen
+[ "$MODEL" = glimmer30 ] && MODEL=glimmer
 case $MODEL in
-    qwen4 | inkling) CTX=${CTX:-} ;;
+    qwen4 | inkling | glimmer | glimmer35) CTX=${CTX:-} ;;
     qwen) CTX=${CTX:-96k} ;;
-    *) echo "run.sh: MODEL should be qwen4, qwen38 (or qwen) or inkling, not $MODEL_RAW" >&2; exit 2 ;;
+    *) echo "run.sh: MODEL should be qwen4, qwen38 (or qwen), inkling, glimmer or glimmer35, not $MODEL_RAW" >&2; exit 2 ;;
 esac
 NAME=exl3-rdna4
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -73,10 +78,16 @@ esac
 # server that is already running
 bad() { echo "run.sh: $*" >&2; exit 2; }
 if [ "$MODEL" != qwen4 ]; then
-    for v in SPLIT NGRAM_RAM PINNED VISION; do
+    for v in SPLIT NGRAM_RAM PINNED; do
         [ -z "${!v:-}" ] || bad "$v only applies to MODEL=qwen4, not MODEL=$MODEL_RAW"
     done
+    case $MODEL in
+        glimmer | glimmer35) ;;
+        *) [ -z "${VISION:-}" ] || bad "VISION only applies to MODEL=qwen4, glimmer or glimmer35, not MODEL=$MODEL_RAW" ;;
+    esac
 fi
+# serve/run_tabby_glimmer.sh's QUANT is MODEL here, so it can't silently pick the other quant
+[ -z "${QUANT:-}" ] || bad "QUANT isn't a container/run.sh setting; use MODEL=glimmer (3.0 bpw) or MODEL=glimmer35 (3.5 bpw)"
 case $MODEL:${DRAFT:-} in
     qwen:) ;;
     qwen:*) bad "DRAFT doesn't apply to MODEL=$MODEL_RAW (it always uses the DFlash2 draft), not DRAFT=$DRAFT" ;;
@@ -84,6 +95,8 @@ case $MODEL:${DRAFT:-} in
     inkling:*) bad "DRAFT should be mtp or dflash2 (the default) for MODEL=inkling, not $DRAFT" ;;
     qwen4: | qwen4:dflash2 | qwen4:mtp | qwen4:none) ;;
     qwen4:*) bad "DRAFT should be mtp, none or dflash2 (the default) for MODEL=qwen4, not $DRAFT" ;;
+    glimmer: | glimmer:dflash2 | glimmer:none | glimmer35: | glimmer35:dflash2 | glimmer35:none) ;;
+    glimmer:* | glimmer35:*) bad "DRAFT should be none or dflash2 (the default) for MODEL=$MODEL_RAW, not $DRAFT" ;;
 esac
 if [ -n "${CTX:-}" ]; then
     if [ "$MODEL" = qwen4 ] && { [ "$CTX" = 1m ] || [ "$CTX" = 1M ]; }; then
@@ -92,7 +105,10 @@ if [ -n "${CTX:-}" ]; then
         # At most 6 digits before comparing, so a long number can't overflow the test
         [[ $CTX =~ ^[1-9][0-9]{0,5}[kK]$ ]] && [ "${CTX%[kK]}" -ge 4 ] ||
             bad "CTX should look like 96k or 128k (at least 4k, with the k; or 1m for MODEL=qwen4), not $CTX"
-        [ "$MODEL" != qwen4 ] || [ "${CTX%[kK]}" -le 1024 ] || bad "CTX for MODEL=qwen4 should be at most 1024k (its native context), not $CTX"
+        case $MODEL in
+            qwen4 | glimmer | glimmer35)
+                [ "${CTX%[kK]}" -le 1024 ] || bad "CTX for MODEL=$MODEL_RAW should be at most 1024k (its native context), not $CTX" ;;
+        esac
     fi
 fi
 if [ -n "${BATCH:-}" ]; then
@@ -105,9 +121,11 @@ fi
 case ${NGRAM_RAM:-} in '' | 0 | 1) ;; *) bad "NGRAM_RAM should be 0 or 1, not $NGRAM_RAM" ;; esac
 case ${PINNED:-} in '' | 0 | 1) ;; *) bad "PINNED should be 0 or 1, not $PINNED" ;; esac
 case ${VISION:-} in '' | 0 | 1) ;; *) bad "VISION should be 0 or 1, not $VISION" ;; esac
-qwen4_args=()
+model_args=()
 if [ "$MODEL" = qwen4 ]; then
-    qwen4_args=(${SPLIT:+-e "SPLIT=$SPLIT"} ${NGRAM_RAM:+-e "NGRAM_RAM=$NGRAM_RAM"} ${PINNED:+-e "PINNED=$PINNED"} ${VISION:+-e "VISION=$VISION"})
+    model_args=(${SPLIT:+-e "SPLIT=$SPLIT"} ${NGRAM_RAM:+-e "NGRAM_RAM=$NGRAM_RAM"} ${PINNED:+-e "PINNED=$PINNED"} ${VISION:+-e "VISION=$VISION"})
+elif [ "$MODEL" = glimmer ] || [ "$MODEL" = glimmer35 ]; then
+    model_args=(${VISION:+-e "VISION=$VISION"})
 fi
 command -v curl >/dev/null || die "needs curl (to check when the server is up)"
 
@@ -265,6 +283,47 @@ elif [ "$MODEL" = qwen4 ]; then
         echo "downloading $dl_desc into $MODELS (about ${dl_size} GB)"
         "$CT" run --rm "${user_args[@]}" -v "$MODELS:/models" "$IMAGE" download "$dl_target" || die "the model download failed (rerun to resume)"
     fi
+elif [ "$MODEL" = glimmer ] || [ "$MODEL" = glimmer35 ]; then
+    # Images published before Muse-Glimmer support refuse MODEL=glimmer and can't download it. Pull once if the local
+    # image is missing or older.
+    ensure_image
+    has_glimmer() {
+        local err rc=0
+        err=$("$CT" run --rm --entrypoint sh "$IMAGE" -c '[ -f "$1" ] && [ -f "$2" ] && grep -q "^  draft_model_name: Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed$" "$1"' \
+            has_glimmer /opt/recipe/container/config.glimmer.yml /opt/recipe/serve/run_tabby_glimmer.sh 2>&1 >/dev/null) || rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        # Exit 1 with no stderr means the image lacks the feature; any other exit (e.g. 125) is a runtime error
+        [ "$rc" -eq 1 ] && [ -z "$err" ] && return 1
+        die "failed to inspect $IMAGE with $CT (exit $rc): ${err:-no output}"
+    }
+    if ! has_glimmer; then
+        if ! $image_pulled; then
+            echo "the local image predates Muse-Glimmer-1.5 support; pulling $IMAGE"
+            "$CT" pull "$IMAGE" || die "couldn't pull $IMAGE"
+        fi
+        has_glimmer || die "$IMAGE has no Muse-Glimmer-1.5 support (container/config.glimmer.yml); set IMAGE to a newer build"
+    fi
+    # The marker names the revision setup/download_models.sh pins; another (or none) downloads again, and the weights'
+    # config.json must be there too. The drafter likewise (its pinned revision and config.json), unless DRAFT=none.
+    if [ "$MODEL" = glimmer35 ]; then
+        gl=$MODELS/Muse-Glimmer-1.5-30B-EXL3-3.5bpw gl_rev=Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw@fc30e5bec0d2a1a20648b60570e688f458f107f2
+        dl_target=glimmer35 dl_size=17.9 main_size=16.2 gl_bpw=3.5
+    else
+        gl=$MODELS/Muse-Glimmer-1.5-30B-EXL3-3.0bpw gl_rev=Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw@ab2610e8553211207256fc22ae30fffcf078424b
+        dl_target=glimmer dl_size=16.3 main_size=14.6 gl_bpw=3.0
+    fi
+    gld=$MODELS/draft/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed
+    need_gld=true; [ "${DRAFT:-}" = none ] && need_gld=false
+    if ! grep -qF "$gl_rev" "$gl/.download-complete" 2>/dev/null || [ ! -f "$gl/config.json" ] ||
+       { $need_gld && { ! grep -qF aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed@8412b274ab5db8d7e8ef2603a87ad240fed26adb "$gld/.download-complete" 2>/dev/null ||
+                         [ ! -f "$gld/config.json" ]; }; }; then
+        dl_desc="Muse-Glimmer-1.5-30B $gl_bpw bpw and its drafter"
+        if ! $need_gld; then
+            dl_target=$dl_target-main dl_size=$main_size dl_desc="Muse-Glimmer-1.5-30B $gl_bpw bpw"
+        fi
+        echo "downloading $dl_desc into $MODELS (about ${dl_size} GB)"
+        "$CT" run --rm "${user_args[@]}" -v "$MODELS:/models" "$IMAGE" download "$dl_target" || die "the model download failed (rerun to resume)"
+    fi
 elif [ ! -f "$MODELS/Qwen3.8-27B-EXL3-SC3.0bpw-H4/.download-complete" ] ||
      [ ! -f "$MODELS/draft/Qwen3.8-27B-DFlash2-EXL3-3.0bpw/.download-complete" ]; then
     echo "downloading Qwen3.8-27B and its drafter into $MODELS (about 14.3 GB)"
@@ -283,11 +342,13 @@ done < <(compgen -e)
 "$CT" rm -f "$NAME" >/dev/null 2>&1 || true
 "$CT" run -d --name "$NAME" "${gpu_args[@]}" "${user_args[@]}" --shm-size 8g \
     -e MODEL="$MODEL" ${CTX:+-e CTX="$CTX"} ${BATCH:+-e BATCH="$BATCH"} ${DRAFT:+-e DRAFT="$DRAFT"} \
-    "${qwen4_args[@]}" "${env_args[@]}" -p "127.0.0.1:$PORT:8096" -v "$MODELS:/models:ro" "$IMAGE" >/dev/null || die "the container didn't start"
-# Seconds-long polls: 6 minutes for qwen and inkling, 10 for qwen4, whose cold load (39.6 GB on disk, half of its
-# routed experts in RAM; longer with NGRAM_RAM=1, which reads the 20.8 GB table into RAM) can take a few minutes
+    "${model_args[@]}" "${env_args[@]}" -p "127.0.0.1:$PORT:8096" -v "$MODELS:/models:ro" "$IMAGE" >/dev/null || die "the container didn't start"
+# Seconds-long polls: 6 minutes for qwen, inkling and glimmer, 10 for qwen4, whose cold load (39.6 GB on disk, half of
+# its routed experts in RAM; longer with NGRAM_RAM=1, which reads the 20.8 GB table into RAM) can take a few minutes
 case $MODEL in
     inkling) want=Inkling-2-Mini-EXL3-3.6bpw polls=120 ;;
+    glimmer) want=Muse-Glimmer-1.5-30B-EXL3-3.0bpw polls=120 ;;
+    glimmer35) want=Muse-Glimmer-1.5-30B-EXL3-3.5bpw polls=120 ;;
     qwen4) want=Qwen4-35B-A3B-EXL3-3.65bpw polls=200 ;;
     *) want=Qwen3.8-27B-EXL3-SC3.0bpw-H4 polls=120 ;;
 esac

@@ -1,6 +1,6 @@
 # Container
 
-One image serves all three profiles with RDNA4-patched ExLlamaV3 (`7c6c5b1f`, `v1.7.4` + dev) and TabbyAPI (`993867f`).
+One image serves every profile with RDNA4-patched ExLlamaV3 (`7c6c5b1f`, `v1.7.4` + dev) and TabbyAPI (`993867f`).
 Weights download once to the host and mount read-only. [Jump to launch commands](#run).
 
 | Profile | Selection | Shared context | DFlash2 draft |
@@ -8,6 +8,7 @@ Weights download once to the host and mount read-only. [Jump to launch commands]
 | [Qwen4-35B-A3B](../docs/qwen4.md) | `MODEL=qwen4` (default) | 256k or native 1M | RadixArk |
 | [Qwen3.8-27B](../docs/models.md#qwen38-27b) | `MODEL=qwen38` or `MODEL=qwen` | 96k or 128k | inco.ai |
 | [Inkling 2 Mini](../docs/models.md#inkling-2-mini) | `MODEL=inkling` | 128k | inco.ai |
+| [Muse-Glimmer-1.5-30B](../docs/glimmer.md) | `MODEL=glimmer` (3.0 bpw) or `MODEL=glimmer35` (3.5 bpw) | 256k or 128k | Meta, quantized by aktor-lab |
 
 ## Host requirements
 
@@ -16,6 +17,7 @@ Weights download once to the host and mount read-only. [Jump to launch commands]
   - **Qwen4 host RAM & SSD:** requires **32 GB of system RAM** and models on an **SSD / NVMe**, since the 20.8 GB 8-bit n-gram table streams from disk. On the 32 GB test machine `MemAvailable` fell 11.0–13.1 GB in `PINNED=0` API runs and 13.26 GB (12.35 GiB) over the 261k sweep (0 swap growth); the 1M climb left 6.01 GiB RAM free. `NGRAM_RAM=1` didn't load on 32 GB (48–64 GB estimated, untested).
   - **Qwen3.8-27B (`MODEL=qwen38`):** 16 GB RAM; 96k fits next to a ~1.9 GB desktop, 128k needs a free card or light desktop (~1 GB).
   - **Inkling 2 Mini (`MODEL=inkling`):** 16 GB RAM; needs a free card at default (128k, 3 slots); next to a light desktop (~1 GB), use `BATCH=1 CTX=64k` or `DRAFT=mtp BATCH=1` (keeps 128k).
+  - **Muse-Glimmer-1.5 (`MODEL=glimmer` / `MODEL=glimmer35`):** 16 GB RAM; needs a dedicated GPU (`3.0 bpw` at 256k peaked at `16,243 / 16,304 MiB` on host; `3.5 bpw` at 128k peaked at `15,905 MiB`; neither tested next to a desktop — see [sharing tips](../docs/glimmer.md#sharing-the-gpu)).
 - Docker or Podman.
 - The `amdgpu` kernel driver, included in current distro kernels (check that `/dev/kfd` exists).
 
@@ -31,6 +33,7 @@ Rootless Podman on Fedora 44 and 45 used the RX 9070 XT. The full 256k and 1M sw
   Cold code ran at 134.0 tok/s and 25k needle recall at 2,344 tok/s, with 0 allocation retries.
   The `medium` effort alias returned `410` and the `get_weather` tool call passed.
 - **Qwen4 at native 1M** also passed a [Podman smoke test](../notes/measurements.md#qwen4-35b-a3b-2026-12-04) on an earlier build.
+- **Muse-Glimmer-1.5** was benchmarked on a host install; container launches require an image built with `container/config.glimmer.yml` (`run.sh` automatically pulls an updated image if your local tag predates it).
 - **Docker**, the Omarchy default, supports rootful and rootless use. Both paths remain untested.
 
 For `7c6c5b1f` and TabbyAPI `993867f`, use an image built after the rebase.
@@ -64,6 +67,8 @@ PINNED=1 container/run.sh              # pinned expert arena (faster prefill, sl
 # Other profiles (16 GB RAM)
 MODEL=qwen38 container/run.sh          # Qwen3.8-27B (~14.3 GB, 96k; CTX=128k for 128k; alias: MODEL=qwen)
 MODEL=inkling container/run.sh         # Inkling 2 Mini (~13.3 GB, 128k; light desktop: BATCH=1 CTX=64k or DRAFT=mtp BATCH=1)
+MODEL=glimmer container/run.sh         # Muse-Glimmer-1.5-30B 3.0 bpw (~16.3 GB, 256k, 2 slots; alias: MODEL=glimmer30)
+MODEL=glimmer35 container/run.sh       # Muse-Glimmer-1.5-30B 3.5 bpw (~17.9 GB, 128k, 2 slots, higher precision)
 
 container/run.sh logs
 container/run.sh stop
@@ -80,9 +85,9 @@ Models download into `~/.cache/exl3-rdna4/models` (`MODELS` changes the path), a
 |---|---|
 | `MODEL` | Choose a profile from the table above. |
 | `CTX` | Set `<n>k` or use `1m` for the complete Qwen4 preset. |
-| `BATCH` | Decode requests together. Defaults to 4 for Qwen4 and 3 for the other models, or 1 at native 1M. |
-| `VISION` | Qwen4 vision tower, on (`1`) by default and off (`0`) at native 1M. |
-| `DRAFT` | Use `mtp` for the built-in Qwen4 or Inkling head, or `none` to disable drafting on Qwen4. |
+| `BATCH` | Decode requests together. Defaults to 4 for Qwen4, 2 for Muse-Glimmer and 3 for the other models, or 1 at native 1M. |
+| `VISION` | Qwen4 and Muse-Glimmer vision tower, on (`1`) by default and off (`0`) at native 1M. |
+| `DRAFT` | Use `mtp` for the built-in Qwen4 or Inkling head, or `none` to disable drafting on Qwen4 or Muse-Glimmer. |
 | `SPLIT` | Qwen4 CPU experts per layer, 0–255. Defaults to 128 at 256k and 240 at native 1M. |
 | `PINNED` | Set `1` for a pinned Qwen4 expert arena. Default `0`. |
 | `NGRAM_RAM` | Set `1` to load the Qwen4 n-gram table into RAM. Failed on 32 GB, estimated 48–64 GB untested. |
@@ -111,7 +116,7 @@ docker run -d --name exl3-rdna4 --device /dev/kfd --device /dev/dri \
 
 With Podman, replace the two `--group-add` flags with `--group-add keep-groups --security-opt label=disable`.
 
-By default the container serves **Qwen4-35B-A3B** (256k); add `-e CTX=1m` for the native 1M preset, `-e MODEL=qwen38` (or `qwen`) for Qwen3.8-27B, or `-e MODEL=inkling` for Inkling 2 Mini. `entrypoint.sh download` fetches Qwen4 into `/models` by default (`download qwen4-main`, `download qwen38` / `download qwen`, or `download inkling`, or the matching `-e MODEL=`, fetches the others), and the default configs expect this layout:
+By default the container serves **Qwen4-35B-A3B** (256k); add `-e CTX=1m` for the native 1M preset, `-e MODEL=qwen38` (or `qwen`) for Qwen3.8-27B, `-e MODEL=inkling` for Inkling 2 Mini, or `-e MODEL=glimmer` / `-e MODEL=glimmer35` for Muse-Glimmer-1.5-30B. `entrypoint.sh download` fetches Qwen4 into `/models` by default (`download qwen4-main`, `download qwen38` / `download qwen`, `download inkling`, `download glimmer` / `download glimmer35` (or their `-main` variants without the drafter), or the matching `-e MODEL=`, fetches the others), and the default configs expect this layout:
 
 | Directory under `/models` | Source |
 |---|---|
@@ -121,8 +126,11 @@ By default the container serves **Qwen4-35B-A3B** (256k); add `-e CTX=1m` for th
 | `draft/Qwen3.8-27B-DFlash2-EXL3-3.0bpw` | [parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw](https://huggingface.co/parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw), revision `3d915b1` (our 3.0 bpw quant of inco.ai's draft) |
 | `Inkling-2-Mini-EXL3-3.6bpw` | [turboderp/Inkling-2-Mini-exl3](https://huggingface.co/turboderp/Inkling-2-Mini-exl3), revision `91947fc` (branch `sc_3.60bpw`) |
 | `draft/Inkling-2-Mini-DFlash2-EXL3-8.0bpw` | [parth-thakre/Inkling-2-Mini-DFlash2-EXL3-8.0bpw](https://huggingface.co/parth-thakre/Inkling-2-Mini-DFlash2-EXL3-8.0bpw), revision `b98b081` (our 8.0 bpw quant of inco.ai's Inkling drafter; not needed with `-e DRAFT=mtp`) |
+| `Muse-Glimmer-1.5-30B-EXL3-3.0bpw` | [Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw), revision `ab2610e` (Apache-2.0; `MODEL=glimmer`) |
+| `Muse-Glimmer-1.5-30B-EXL3-3.5bpw` | [Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw), revision `fc30e5b` (Apache-2.0; `MODEL=glimmer35`) |
+| `draft/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed` | [aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed](https://huggingface.co/aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed), revision `8412b27` (aktor-lab's quant of Meta's DFlash2 drafter, Apache-2.0; not needed with `-e DRAFT=none`) |
 
-Pass `-e CTX=1m` for Qwen4's native 1M preset (`1024k`, `BATCH=1`, `SPLIT=240`, `VISION=0`), `-e CTX=128k` for another size, `-e BATCH=1` for one request at a time, `-e DRAFT=mtp` for Qwen4's or Inkling's built-in MTP head, `-e SPLIT=<n>`, `-e VISION=0`, `-e PINNED=1`, `-e NGRAM_RAM=1` or `-e DRAFT=none` for Qwen4, or `-e EXL3_TUNING=0` to run our patch's kernels at upstream defaults. With `MODEL=qwen38` (`qwen`), extra arguments after the image name go to TabbyAPI (`--max-batch-size 2`, `--config /path/in/container.yml`, etc.); with Qwen4 and Inkling they're refused because TabbyAPI ignores them next to `--config`. The baked-in configs are [`config.yml`](config.yml), [`config.qwen4.yml`](config.qwen4.yml), and [`config.inkling.yml`](config.inkling.yml) (the latter two merged over `config.yml`), matching the host install except for `/models` paths, `0.0.0.0` binding inside the container, and auth off. The image also carries Qwen4's `qwen4-effort-aliases` chat template in `tabbyAPI/templates/`.
+Pass `-e CTX=1m` for Qwen4's native 1M preset (`1024k`, `BATCH=1`, `SPLIT=240`, `VISION=0`), `-e CTX=128k` for another size, `-e BATCH=1` for one request at a time, `-e DRAFT=mtp` for Qwen4's or Inkling's built-in MTP head, `-e SPLIT=<n>`, `-e PINNED=1` or `-e NGRAM_RAM=1` for Qwen4, `-e VISION=0` or `-e DRAFT=none` for Qwen4 or Muse-Glimmer, or `-e EXL3_TUNING=0` to run our patch's kernels at upstream defaults. With `MODEL=qwen38` (`qwen`), extra arguments after the image name go to TabbyAPI (`--max-batch-size 2`, `--config /path/in/container.yml`, etc.); with Qwen4, Inkling and Muse-Glimmer they're refused because TabbyAPI ignores them next to `--config`. The baked-in configs are [`config.yml`](config.yml), [`config.qwen4.yml`](config.qwen4.yml), [`config.inkling.yml`](config.inkling.yml), and [`config.glimmer.yml`](config.glimmer.yml) (the latter three merged over `config.yml`; `MODEL=glimmer35` applies `QUANT=3.5` to the last), matching the host install except for `/models` paths, `0.0.0.0` binding inside the container, and auth off. The image also carries Qwen4's `qwen4-effort-aliases` chat template in `tabbyAPI/templates/`.
 
 ## Build
 
