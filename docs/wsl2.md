@@ -22,6 +22,23 @@ Verified end-to-end on Windows 11 with Ubuntu 24.04 across all three profiles (`
 
 Requirements: current AMD Adrenalin driver on Windows 11, Ubuntu 22.04 or 24.04 on WSL2, **32 GB RAM**, and **at least 60 GB free** on the Windows drive holding the Ubuntu virtual disk.
 
+### One-line install (PowerShell)
+
+Run in Windows PowerShell to check your GPU, RAM/commit headroom, disk space, `.wslconfig`, and Ubuntu WSL2 (`systemd=true`), then clone into `~/exl3-rdna4-recipes` and run `setup/setup_wsl2.sh` and `serve/run_wsl2.sh`:
+
+```powershell
+# Default: Qwen3.8-27B
+irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
+
+# Other models: Muse-Glimmer-1.5 (3.0 bpw) or Inkling 2 Mini
+$env:MODEL = "glimmer"; irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
+$env:MODEL = "inkling"; irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
+```
+
+Options: `$env:DISTRO = "Ubuntu-24.04"` (defaults to an existing `Ubuntu-24.04` / `Ubuntu-22.04` distro, else `Ubuntu-24.04`) and `$env:NO_START = "1"` (set up without starting TabbyAPI). The installer never overwrites an existing `.wslconfig`, never force-reboots, and asks before running `wsl --shutdown`. Prefer delegating the whole setup to an AI coding agent? Use the [copy-paste agent prompt](../README.md#or-let-your-coding-agent-set-it-up).
+
+### Manual setup
+
 1. Create or edit `%UserProfile%\.wslconfig` on Windows (for a 32 GB RAM host):
 
    ```ini

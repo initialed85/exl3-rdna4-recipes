@@ -31,13 +31,17 @@ Presets: `CTX=1m` (Qwen4 1M) · `MODEL=glimmer` (3.0 bpw, 256k) · `MODEL=glimme
 
 ### Windows 11 (WSL2)
 
-Supports **Qwen3.8-27B**, **Muse-Glimmer-1.5** (`3.0 bpw`), and **Inkling 2 Mini** via `/dev/dxg` + `librocdxg`. Set up `.wslconfig` and a custom page file first ([WSL2 guide](docs/wsl2.md)), then inside Ubuntu 22.04 or 24.04 (`~`, not `/mnt/c`):
+Supports **Qwen3.8-27B**, **Muse-Glimmer-1.5** (`3.0 bpw`), and **Inkling 2 Mini** via `/dev/dxg` + `librocdxg`. Run from Windows PowerShell ([WSL2 guide](docs/wsl2.md)):
 
-```bash
-git clone https://github.com/parth-thakre/exl3-rdna4-recipes && cd exl3-rdna4-recipes
-setup/setup_wsl2.sh        # or MODEL=glimmer / MODEL=inkling
-serve/run_wsl2.sh          # or MODEL=glimmer / MODEL=inkling
+```powershell
+# Default: Qwen3.8-27B (checks GPU, commit memory, .wslconfig, and Ubuntu WSL2)
+irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
+
+# Swap model: Muse-Glimmer-1.5 (3.0 bpw) or Inkling 2 Mini
+$env:MODEL = "glimmer"; irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
 ```
+
+Options: `$env:MODEL = "inkling"` · `$env:DISTRO = "Ubuntu-24.04"` · `$env:NO_START = "1"`. Or run manually inside Ubuntu (`~`, not `/mnt/c`): `setup/setup_wsl2.sh && serve/run_wsl2.sh`.
 
 ### Host install
 
@@ -53,6 +57,26 @@ setup/download_models.sh && serve/run_tabby_qwen4.sh
 ```
 
 For Muse-Glimmer-1.5: `setup/download_models.sh glimmer && serve/run_tabby_glimmer.sh` (or `glimmer35` + `QUANT=3.5`).
+
+</details>
+
+### Or let your coding agent set it up
+
+<details><summary>Copy-paste prompt for Claude Code, Codex, OpenCode, Cursor, or Antigravity (Linux &amp; Windows 11)</summary>
+
+```text
+Set up https://github.com/parth-thakre/exl3-rdna4-recipes on this machine.
+
+1. Read README.md from the repo first (and docs/wsl2.md if on Windows).
+2. Inspect this machine read-only: OS, GPU/driver, physical RAM (and Windows commit/page file if on Windows), free disk space, and current desktop VRAM usage.
+3. Recommend the best install route (Linux container, Linux host build, or Windows 11 WSL2) and best model for my RAM and free VRAM:
+   - 32 GB+ RAM on Linux: Qwen4-35B-A3B (or CTX=1m on a free card)
+   - 16 GB RAM on Linux, or Windows 11 WSL2: Muse-Glimmer-1.5 (3.0 bpw), Qwen3.8-27B, or Inkling 2 Mini
+4. Ask before running sudo, installing packages, rebooting, editing .wslconfig / /etc/wsl.conf / Windows page file, or starting large model downloads.
+5. Run the repo's official scripts (install.sh / container/run.sh, setup/ + serve/, or install.ps1 / setup_wsl2.sh + run_wsl2.sh) — never clone under /mnt/c on WSL2.
+6. Verify GET http://127.0.0.1:8096/health and send one short /v1/chat/completions test request.
+7. Report the local API URL, active model, and where the API key file lives (tabbyAPI/api_tokens.yml for host/WSL2; no key for container) without printing any secrets.
+```
 
 </details>
 
