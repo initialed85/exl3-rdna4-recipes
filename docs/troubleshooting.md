@@ -46,7 +46,9 @@ sudo pacman -S rocm-hip-sdk rocm-smi-lib hipblaslt hipsparselt gcc git curl uv
 uv python install 3.12 && export PYTHON=$(uv python find 3.12)
 ```
 
-We haven't tested native Windows or Ubuntu 24.04 under WSL2. ROCm still has open `gfx1201` issues on native Windows.
+### Windows
+
+Use [WSL2](wsl2.md). We haven't tested native Windows, where ROCm still has open `gfx1201` issues.
 
 ## Startup failures
 

@@ -12,6 +12,13 @@ if [ ! -f "$VENV/bin/activate" ]; then
 fi
 source "$VENV/bin/activate" || return 1
 
+# WSL2 reaches the GPU through /dev/dxg instead of /dev/kfd (docs/wsl2.md). ROCm before 7.13 only looks there when told
+# to, and its profiler hook aborts the process because WSL has no /sys/class/kfd.
+if [ -e /dev/dxg ] && [ ! -e /dev/kfd ]; then
+    export HSA_ENABLE_DXG_DETECTION=${HSA_ENABLE_DXG_DETECTION:-1}
+    export ROCPROFILER_REGISTER_ENABLED=${ROCPROFILER_REGISTER_ENABLED:-0}
+fi
+
 # Pick the 9070 XT. On the test machine device 0 is the 9070 XT and the CPU's gfx1036 iGPU is hidden this way.
 # Check `rocminfo` / `amd-smi list` if you have more than one GPU.
 export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}

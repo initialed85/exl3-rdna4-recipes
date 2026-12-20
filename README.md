@@ -7,7 +7,7 @@ Also ships 16 GB RAM profiles for **Qwen3.8-27B** and **Inkling 2 Mini**. Built 
 ## Quick start
 
 > [!NOTE]
-> Linux with `amdgpu` only (tested on RX 9070 XT; RX 9070 shares `gfx1201`). **Qwen4 needs 32 GB RAM and an SSD** — on 16 GB RAM machines, pass `MODEL=qwen38` or `MODEL=inkling`.
+> Linux with `amdgpu` (tested on RX 9070 XT; RX 9070 shares `gfx1201`), or [Windows 11 with WSL2](docs/wsl2.md) for Qwen3.8. **Qwen4 needs 32 GB RAM and an SSD** — on 16 GB RAM machines, pass `MODEL=qwen38` or `MODEL=inkling`.
 
 ### Container (no host ROCm or Python needed)
 
@@ -81,6 +81,7 @@ Full guides live in [docs/](docs/) and [notes/](notes/):
 - [Qwen4 tuning, 1M scaling, quants & Radiance comparison](docs/qwen4.md)
 - [16 GB RAM models: Qwen3.8-27B & Inkling 2 Mini](docs/models.md)
 - [Troubleshooting, host ROCm packages & GPU hang triage](docs/troubleshooting.md)
+- [Windows 11 with WSL2](docs/wsl2.md)
 - [Container flags, storage & image builds](container/README.md) · [Open WebUI setup](serve/open-webui.md)
 - [Patch breakdown (6 commits)](patches/README.md) · [Measurements](notes/measurements.md)
 - [Benchmarks](bench/README.md) · [HIP kernel probes](kernels/README.md) · [Research log](notes/research-log.md) · [Reviews](notes/reviews.md)
