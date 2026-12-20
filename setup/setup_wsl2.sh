@@ -9,7 +9,7 @@
 # Stages: preflight rocm rocdxg verify venv torchfix build tabby models
 #
 # Environment overrides:
-#   MODEL        which weights to download: qwen38 (default) or inkling
+#   MODEL        which weights to download: qwen38 (default), glimmer (3.0 bpw), or inkling
 #   ROCM_VER     ROCm release from AMD's apt repository (default 7.2.1)
 #   ROCDXG_VER   librocdxg release matching it (default 1.2.0)
 #   MAX_JOBS     parallel compile jobs (default: one per 3 GB of the build's memory limit)
@@ -29,12 +29,14 @@ warn() { echo "warning: $*" >&2; }
 die()  { echo "setup_wsl2.sh: $*" >&2; exit 1; }
 
 # apt_install PACKAGE...: apt-get install under a memory limit. Unpacking ROCm's multi-GB packages otherwise fills the
-# file cache, and Windows can run out of memory and stop WSL halfway through.
+# file cache, and Windows can run out of memory and stop WSL halfway through. Keep-Downloaded-Packages=false drops
+# .deb archives immediately so they don't permanently bloat the WSL VHDX.
 apt_install() {
+    local opts=(-y -o APT::Keep-Downloaded-Packages=false)
     if [ -d /run/systemd/system ]; then
-        sudo systemd-run --scope --quiet -p MemoryMax=4G -p MemorySwapMax=4G -- apt-get install -y "$@"
+        sudo systemd-run --scope --quiet -p MemoryMax=4G -p MemorySwapMax=4G -- apt-get install "${opts[@]}" "$@"
     else
-        sudo apt-get install -y "$@"
+        sudo apt-get install "${opts[@]}" "$@"
     fi
 }
 
@@ -61,17 +63,23 @@ stage_preflight() {
         *) die "needs Ubuntu 22.04 or 24.04, not $id" ;;
     esac
     case $ROOT/ in /mnt/[a-z]/*) die "this clone is on a Windows drive, where model loading crawls; clone it under ~" ;; esac
-    case $MODEL in qwen38 | inkling) ;; *) die "MODEL must be qwen38 or inkling, not $MODEL" ;; esac
+    case $MODEL in qwen38 | glimmer | glimmer30 | inkling) ;; *) die "MODEL must be qwen38, glimmer, or inkling, not $MODEL" ;; esac
 
     ram=$(wsl_ram_gb)
     echo "RAM in WSL: $ram GB"
     [ "$ram" -ge 14 ] || warn "under 16 GB in WSL; raise memory= in .wslconfig (docs/wsl2.md)"
     can_cap || warn "no systemd user session: steps will run without memory limits. Set systemd=true in /etc/wsl.conf (docs/wsl2.md)"
 
+    local need=22
+    [ "$MODEL" = qwen38 ] || need=24
     read -r limit free < <(win_commit) || true
     if [ -n "$limit" ]; then
         echo "Windows memory limit (RAM + page files): $limit GB, $free GB free"
-        [ "$limit" -ge 60 ] || warn "serving needs about 22 GB free of that limit; a larger Windows page file raises it (docs/wsl2.md)"
+        if [ -n "$free" ] && [ "$free" -lt "$need" ]; then
+            warn "only $free GB of Windows commit is free; serving $MODEL needs about $need GB free (docs/wsl2.md)"
+        elif [ "$limit" -lt 60 ]; then
+            warn "Windows commit limit is $limit GB (aim for at least 60 GB for comfortable headroom; docs/wsl2.md)"
+        fi
     else
         warn "couldn't ask Windows how much memory is free; see docs/wsl2.md, Memory"
     fi
@@ -88,10 +96,10 @@ stage_rocm() {
     if ! grep -qs "rocm/apt/$ROCM_VER" /etc/apt/sources.list.d/rocm*.list; then
         local base deb tmp
         base=https://repo.radeon.com/amdgpu-install/$ROCM_VER/ubuntu/$(. /etc/os-release && echo "$VERSION_CODENAME")
-        deb=$(curl -fsSL "$base/" | grep -oE 'amdgpu-install_[^"<>]+_all\.deb' | sort -u | tail -n 1) || true
+        deb=$(curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 "$base/" | grep -oE 'amdgpu-install_[^"<>]+_all\.deb' | sort -uV | tail -n 1) || true
         [ -n "$deb" ] || die "no amdgpu-install package at $base"
         tmp=$(mktemp -d)
-        curl -fL -o "$tmp/$deb" "$base/$deb"
+        curl -fL --connect-timeout 15 --retry 3 --retry-delay 2 -o "$tmp/$deb" "$base/$deb"
         sudo apt-get update
         apt_install "$tmp/$deb"
         rm -rf "$tmp"
@@ -114,7 +122,7 @@ stage_rocdxg() {
         return
     fi
     local tmp; tmp=$(mktemp -d)
-    curl -fL -o "$tmp/rocdxg-roct.deb" \
+    curl -fL --connect-timeout 15 --retry 3 --retry-delay 2 -o "$tmp/rocdxg-roct.deb" \
         "https://github.com/ROCm/librocdxg/releases/download/v$ROCDXG_VER/rocdxg-roct_${ROCDXG_VER}_amd64.deb"
     apt_install "$tmp/rocdxg-roct.deb"
     rm -rf "$tmp"
@@ -132,7 +140,7 @@ stage_verify() {
 
 stage_venv() {
     say "Python environment (about 15 GB)"
-    capped 8 "$ROOT/setup/make_venv.sh"
+    PIP_NO_CACHE_DIR=1 capped 8 "$ROOT/setup/make_venv.sh"
 }
 
 torch_gpu() {
@@ -176,7 +184,7 @@ stage_build() {
 
 stage_tabby() {
     say "TabbyAPI"
-    "$ROOT/setup/install_tabby.sh"
+    PIP_NO_CACHE_DIR=1 "$ROOT/setup/install_tabby.sh"
 }
 
 stage_models() {

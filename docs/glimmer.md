@@ -33,6 +33,8 @@ After running the [host build steps](../README.md#host-install), download a quan
 
 Stop any running TabbyAPI instance with `serve/stop_tabby.sh` first. Query the [OpenAI-compatible endpoint](../README.md#calling-the-api) with `"model": "Muse-Glimmer-1.5-30B-EXL3-3.0bpw"` (or `-3.5bpw`) and `"reasoning_effort"` set to `low`, `medium`, `high`, or `xhigh`.
 
+On Windows 11, `3.0 bpw` also runs under WSL2 (`128k`, DFlash2, `103–115 tok/s`) via `MODEL=glimmer setup/setup_wsl2.sh` and `MODEL=glimmer serve/run_wsl2.sh` — see [docs/wsl2.md](wsl2.md).
+
 ## 3.0 vs 3.5 bpw
 
 Short-context code speed is nearly identical on both presets. **3.0 bpw** buys double the context window (256k vs 128k) and ~10–24% faster long-context prefill/decode; **3.5 bpw** cuts quantization KL divergence in half (`0.0253` vs `0.0491` on wiki2).
@@ -61,6 +63,7 @@ Pick **3.0 bpw** if your workflows regularly pass 128k tokens; pick **3.5 bpw** 
 | `BATCH` | Concurrent slots (default `2`). |
 | `DRAFT` | `dflash2` (default) or `none` (drops code throughput ~3×, frees drafter VRAM). |
 | `VISION` | `1` (default, loads vision encoder in host RAM) or `0` (saves host RAM). |
+| `CHUNK` / `RESERVE` / `RECURRENT_CACHE` | Optional overrides for `chunk_size`, `autosplit_reserve`, and `sysmem_recurrent_cache` (used by `serve/run_wsl2.sh`). |
 
 ## Benchmarks
 

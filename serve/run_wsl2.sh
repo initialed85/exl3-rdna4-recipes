@@ -3,11 +3,12 @@
 # memory limit. Stop the server with serve/stop_tabby.sh, as on native Linux.
 #
 #   serve/run_wsl2.sh                  Qwen3.8-27B, 96k context
-#   CTX=64k serve/run_wsl2.sh          CTX, BATCH and extra arguments work as in serve/run_tabby.sh
-#   MODEL=inkling serve/run_wsl2.sh    Inkling 2 Mini (not yet tested on WSL2)
+#   CTX=64k serve/run_wsl2.sh          CTX, BATCH and extra CLI args work as in serve/run_tabby.sh (qwen38 only)
+#   MODEL=glimmer serve/run_wsl2.sh    Muse-Glimmer-1.5-30B (3.0 bpw, 128k, DFlash2, chunk_size 1024; env overrides only)
+#   MODEL=inkling serve/run_wsl2.sh    Inkling 2 Mini (64k, BATCH=1, MTP, chunk_size 1024, reserve 512; env overrides only)
 #
 # Environment overrides:
-#   WSL_MEM_MAX          the server's limit on RAM inside WSL, in GB (default: 6 for qwen38, 10 for inkling)
+#   WSL_MEM_MAX          the server's limit on RAM inside WSL, in GB (default: 6 for qwen38, 8 for glimmer/inkling)
 #   ALLOW_LOW_MEMORY=1   start even if Windows looks short of memory
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,15 +18,37 @@ die() { echo "run_wsl2.sh: $*" >&2; exit 1; }
 [ -e /dev/dxg ] || die "/dev/dxg is missing; on native Linux use serve/run_tabby.sh"
 case ${MODEL:-qwen38} in
     # The example config's 4 GB cache of recurrent states doesn't fit this limit; 1 GB does
-    qwen38)  gb=${WSL_MEM_MAX:-6}; cmd=("$ROOT/serve/run_tabby.sh" --sysmem-recurrent-cache 1024 "$@") ;;
-    inkling) gb=${WSL_MEM_MAX:-10}; cmd=("$ROOT/serve/run_tabby_inkling.sh" "$@") ;;
-    *) die "MODEL must be qwen38 or inkling, not $MODEL" ;;
+    qwen38)
+        gb=${WSL_MEM_MAX:-6}
+        cmd=("$ROOT/serve/run_tabby.sh" --sysmem-recurrent-cache 1024 "$@") ;;
+    glimmer | glimmer30)
+        gb=${WSL_MEM_MAX:-8}
+        # Windows WDDM keeps ~1.1 GiB VRAM for the desktop; 128k + 1024-token prefill chunks fit cleanly with DFlash2
+        export CTX=${CTX:-128k} CHUNK=${CHUNK:-1024} RECURRENT_CACHE=${RECURRENT_CACHE:-1024}
+        cmd=("$ROOT/serve/run_tabby_glimmer.sh" "$@") ;;
+    inkling)
+        gb=${WSL_MEM_MAX:-8}
+        # Default 128k / chunk_size 2048 / reserve 768 OOMs under Windows WDDM; these defaults fit cleanly on 16 GB
+        export CTX=${CTX:-64k} BATCH=${BATCH:-1} DRAFT=${DRAFT:-mtp}
+        export CHUNK=${CHUNK:-1024} RESERVE=${RESERVE:-512} RECURRENT_CACHE=${RECURRENT_CACHE:-1024}
+        cmd=("$ROOT/serve/run_tabby_inkling.sh" "$@") ;;
+    *) die "MODEL must be qwen38, glimmer, or inkling, not $MODEL" ;;
 esac
 [[ $gb =~ ^[1-9][0-9]*$ ]] || die "WSL_MEM_MAX should be a number of GB, not $gb"
 
+port=${PORT:-8096}
+for ((i = 1; i <= $#; i++)); do
+    case ${!i} in
+        --port=*) port=${!i#--port=} ;;
+        --port|-p)
+            j=$((i + 1))
+            [ "$j" -le $# ] && port=${!j} ;;
+    esac
+done
+
 # A second server would load the model again and could exhaust Windows' memory before it noticed the port is taken
-if curl -fsS -m 3 http://127.0.0.1:8096/health >/dev/null 2>&1; then
-    die "a server is already running on port 8096; stop it with serve/stop_tabby.sh"
+if [[ $port =~ ^[0-9]+$ ]] && curl -fsS -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    die "a server is already running on port $port; stop it with serve/stop_tabby.sh"
 fi
 
 # Windows commits a GB of its own memory for every GB allocated on the GPU (up to 16), on top of the server's RAM

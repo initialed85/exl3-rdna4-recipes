@@ -105,6 +105,10 @@ collect() {
     run lspci -nn 2>/dev/null | grep -iE 'vga|display|3d' || echo "lspci not available"
     lsmod 2>/dev/null | grep -q '^amdgpu' && echo "amdgpu module: loaded" || echo "amdgpu module: NOT loaded"
     ls -l /dev/kfd /dev/dri/renderD* 2>&1
+    if [ -e /dev/dxg ]; then
+        ls -l /dev/dxg /usr/lib/wsl/lib/libdxcore.so 2>&1
+        dpkg-query -W -f 'rocdxg-roct: ${Version} (${db:Status-Abbrev})\n' rocdxg-roct 2>&1 || true
+    fi
     echo "you: $(id)"
     command -v amd-smi >/dev/null && run amd-smi metric --mem-usage 2>/dev/null | grep -E 'GPU|VRAM'
     command -v hipconfig >/dev/null && echo "hipconfig: $(hipconfig --version 2>/dev/null)" || echo "hipconfig: not installed (fine for the container)"

@@ -9,6 +9,7 @@ The detail behind the main [`README.md`](../README.md): how each profile and pat
   - [What 128k needs, and what lowers it (2026-10-14)](#what-128k-needs-and-what-lowers-it-2026-10-14)
 - [Recommended request settings](#recommended-request-settings)
 - [Results](#results)
+  - [Windows 11 WSL2 (2026-12-20)](#windows-11-wsl2-2026-12-20)
   - [RDNA4 WMMA comparison](#rdna4-wmma-comparison)
   - [Muse-Glimmer-1.5-30B (2026-12-19)](#muse-glimmer-15-30b-2026-12-19)
   - [Qwen4-35B-A3B (2026-12-04)](#qwen4-35b-a3b-2026-12-04)
@@ -156,6 +157,39 @@ marked "new base" are on exllamav3 0662fac + our patches (the previous base) and
 tracks each move from 9cc3bd1 through v1.6.5, v1.6.6, v1.6.7, `b053208`, `ba40190`, `ee128030`, `e900f844`, and `889cdeb9` to the current base `7c6c5b1f` (`v1.7.4` + 77); the rest are on the old base (exllamav3 f1cf869 + the single-request
 patches, TabbyAPI f07131c). Context sizes like "80k" mean the server's `max_seq_len`/`cache_size` (80k = 81,920
 tokens).
+
+### Windows 11 WSL2 (2026-12-20)
+
+Full from-scratch verification of `setup/setup_wsl2.sh` and `serve/run_wsl2.sh` (PR #5 by `@jesseobrien`, extended with
+Muse-Glimmer-1.5 `3.0 bpw` and WDDM-tuned Inkling 2 Mini defaults) on Windows 11 Pro `10.0.26300`, Ryzen 7 9700X,
+32 GB RAM (`30.9 GiB` usable, custom `28,672–32,768 MB` pagefile → `58.88 GiB` total commit), RX 9070 XT, Adrenalin
+`32.0.32031.5009` (2026-12-13), WSL `3.0.5.0` (kernel `6.18.58.1-1`), Ubuntu `24.04.5 LTS` (`systemd=true`), ROCm
+`7.2.1`, `librocdxg 1.2.0`, PyTorch `2.13.0+rocm7.2` (worked out of the box without replacing `libhsa-runtime64`),
+ExLlamaV3 `7c6c5b1f` + 6 RDNA4 patches (`53b2b117`), and TabbyAPI `993867f`.
+
+Under Windows WDDM, free VRAM inside WSL2 before loading any model was `15,124.9 / 16,191.5 MiB` (`~1,067 MiB` reserved
+by the Windows desktop). `bench/test_wmma_gemv.py` passed with `worst relative error 5.6e-06`.
+
+| Model & WSL2 settings | Load / Windows commit free | Decode (tok/s) | Prefill / notes |
+|:---|:---|:---|:---|
+| **Qwen3.8-27B** (`96k`, 3 slots, DFlash2 `3.0 bpw`, `sysmem_recurrent_cache: 1024`, `MemoryMax=6G`) | `20 s` / `14 GB` of `58 GB` | `bench_api.py` (3 runs): greedy code **158.4 / 155.5 / 154.2**; sampled prose **63.6 / 70.2 / 69.5** | Warm prefill **1,782–1,799** (`7.7k`) & **1,822–1,830** (`29.4k`); Windows `http://127.0.0.1:8096/health` OK |
+| **Muse-Glimmer-1.5** (`3.0 bpw`, `128k`, 2 slots, DFlash2, `CHUNK=1024`, `RECURRENT_CACHE=1024`, `MemoryMax=8G`) | `12.8–20 s` / `13 GB` of `58 GB` | 1,000-tok `low` code (3 runs): **102.9 / 114.8 / 103.8** server (`98.4 / 100.9 / 99.8` wall) | First-ever request took `115.3 s` (cold Triton JIT on fresh cache); warm TTFT `0.23 s` |
+| **Inkling 2 Mini** (`3.6 bpw`, `64k`, 1 slot, `DRAFT=mtp`, `CHUNK=1024`, `RESERVE=512`, `RECURRENT_CACHE=1024`, `MemoryMax=8G`) | `56 s` / `15 GB` of `58 GB` | 800-tok greedy code: **121.0 / 123.7** warm (`44.6` cold run 1) | Native defaults (`128k/b3`, `64k/b1`, `32k/b1`, and `64k MTP` with `chunk_size: 2048`, `reserve: [768]`) OOMed at layer 26/30 (87%) under WDDM's `15,125 MiB` budget |
+
+Qwen3.8-27B `bench/context_bench.py` on Ubuntu 24.04.5 (`4/4` verbatim needle recall):
+
+| Depth | Prefill (tok/s) | Decode (tok/s) | Recall |
+|---|---:|---:|:---|
+| 8k | 1,950 | **196.7** | yes |
+| 32k | 1,207 | **224.4** | yes |
+| 64k | 1,345 | **132.9** | yes |
+| 90k (`95,560` tok) | 1,107 | **117.7** | yes |
+
+For comparison, `@jesseobrien`'s PR #5 Ubuntu 22.04 run (Qwen3.8-27B at `659171f`, `96k`, 3 slots, DFlash2) recorded
+`bench_api.py` greedy code `110, 107, 171, 172, 164 tok/s`, sampled prose `69–78 tok/s`, `7.7k` prefill
+`1,878–2,069 tok/s`, `29k` prefill `1,694–2,085 tok/s`, `context_bench.py` `4/4` recall (`8k`: `2,086 / 102`, `32k`:
+`1,801 / 157`, `64k`: `1,304 / 151`, `90k`: `1,145 / 132`), `test_wmma_model.py` `100%` top-1 agreement (`max KL 4.5e-05`),
+and `test_wmma_gemv.py` `worst relative error 5.6e-06`.
 
 ### RDNA4 WMMA comparison
 

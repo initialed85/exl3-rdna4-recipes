@@ -20,7 +20,8 @@ or `| MODEL=inkling bash`. If you already have a clone, use [`container/run.sh`]
 The launcher downloads the selected weights and replaces the running container.
 
 **Host install.** Install [ROCm and Python](troubleshooting.md#host-packages) and allow about 15 GB for the virtual
-environment in addition to the weights. The two profiles share the same build.
+environment in addition to the weights. The two profiles share the same build. On Windows 11, both Qwen3.8 and Inkling
+(plus Muse-Glimmer `3.0 bpw`) run via [WSL2](wsl2.md).
 
 ```bash
 git clone https://github.com/parth-thakre/exl3-rdna4-recipes && cd exl3-rdna4-recipes

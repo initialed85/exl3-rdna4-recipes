@@ -1,19 +1,28 @@
 # Windows 11 with WSL2
 
-[Set up](#set-up) · [Memory](#memory) · [Problems](#problems)
+[Profiles](#profiles) · [Set up](#set-up) · [Memory and WDDM](#memory-and-wddm) · [Benchmarks](#benchmarks) · [Problems](#problems)
 
-Qwen3.8-27B runs on an RX 9070 XT under WSL2. WSL2 has no `amdgpu` driver or `/dev/kfd`,
-so the [container](../container/README.md) doesn't work there. ROCm goes through `/dev/dxg` and AMD's
-[librocdxg](https://github.com/ROCm/librocdxg) to the Windows driver instead.
+Run **Qwen3.8-27B**, **Muse-Glimmer-1.5-30B** (`3.0 bpw`), and **Inkling 2 Mini** on a 16 GB RX 9070 XT under Windows 11 and WSL2. Because WSL2 has no `amdgpu` kernel driver or `/dev/kfd`, the [Linux container](../container/README.md) does not work here — ROCm instead bridges to the Windows Adrenalin driver through `/dev/dxg` and AMD's [librocdxg](https://github.com/ROCm/librocdxg).
 
-Only Qwen3.8 has been run on WSL2 so far. Inkling 2 Mini should fit but is untested, and the WSL2 launcher doesn't offer Qwen4.
+Verified end-to-end on Windows 11 with Ubuntu 22.04 and Ubuntu 24.04 (`WSL 3.0.5`, ROCm `7.2.1`, `librocdxg 1.2.0`, ExLlamaV3 `7c6c5b1f` + RDNA4 patches).
+
+## Profiles
+
+`serve/run_wsl2.sh` applies WSL2 memory caps (`systemd-run`) and WDDM-safe defaults automatically:
+
+| Profile | Setup & launch | WSL2 defaults | Tested decode (tok/s) |
+|:---|:---|:---|---:|
+| **Qwen3.8-27B** (default) | `setup/setup_wsl2.sh`<br>`serve/run_wsl2.sh` | 96k Q4 KV, 3 slots, DFlash2, `6 GB` RAM cap | **154–158** code / **64–70** prose |
+| **Muse-Glimmer-1.5** (`3.0 bpw`) | `MODEL=glimmer setup/setup_wsl2.sh`<br>`MODEL=glimmer serve/run_wsl2.sh` | 128k Q4 KV, 2 slots, DFlash2, `CHUNK=1024`, `8 GB` cap | **103–115** code (`low`) |
+| **Inkling 2 Mini** (`3.6 bpw`) | `MODEL=inkling setup/setup_wsl2.sh`<br>`MODEL=inkling serve/run_wsl2.sh` | 64k Q4 KV, 1 slot, MTP, `CHUNK=1024`, `RESERVE=512`, `8 GB` cap | **121–124** code |
+
+`serve/run_wsl2.sh` intentionally does not offer **Qwen4-35B-A3B** (39.6 GB weights + CPU-split MoE RAM pressure compete with Windows' 1:1 GPU commit charge). `MODEL=glimmer` targets the tested `3.0 bpw` quant (`glimmer30` is an alias).
 
 ## Set up
 
-You need a current AMD Adrenalin driver, Ubuntu 22.04 or 24.04 in WSL2, 32 GB of RAM and about 60 GB free on the
-Windows drive that holds Ubuntu.
+Requirements: current AMD Adrenalin driver on Windows 11, Ubuntu 22.04 or 24.04 on WSL2, **32 GB RAM**, and **at least 60 GB free** on the Windows drive holding the Ubuntu virtual disk.
 
-1. Create or edit `%UserProfile%\.wslconfig` on Windows. For example, on a PC with 32 GB of RAM:
+1. Create or edit `%UserProfile%\.wslconfig` on Windows (for a 32 GB RAM host):
 
    ```ini
    [wsl2]
@@ -24,55 +33,73 @@ Windows drive that holds Ubuntu.
    autoMemoryReclaim=dropCache
    ```
 
-2. Check that `/etc/wsl.conf` in Ubuntu turns systemd on. The scripts use it to limit memory.
+2. Ensure `/etc/wsl.conf` inside Ubuntu enables systemd (required for the per-step and server memory caps):
 
    ```ini
    [boot]
    systemd=true
    ```
 
-3. Give Windows a [large enough page file](#memory), then run `wsl --shutdown` in PowerShell and open Ubuntu again.
+3. Configure a [custom Windows page file](#memory-and-wddm) so RAM + page file reaches at least **60 GB**, then run `wsl --shutdown` in PowerShell and reopen Ubuntu.
 
-4. Install from your Linux home directory, not `/mnt/c`:
+4. Clone under your Linux home directory (**never `/mnt/c`**, where loading crawls) and run setup:
 
    ```bash
    cd ~ && git clone https://github.com/parth-thakre/exl3-rdna4-recipes && cd exl3-rdna4-recipes
-   setup/setup_wsl2.sh
-   serve/run_wsl2.sh
+   setup/setup_wsl2.sh          # or MODEL=glimmer / MODEL=inkling
+   serve/run_wsl2.sh            # or MODEL=glimmer / MODEL=inkling
    ```
 
-The setup script asks for your password to install packages. If it stops, run it again: finished steps are quick to repeat.
+`setup/setup_wsl2.sh` runs nine resumable stages (`preflight rocm rocdxg verify venv torchfix build tabby models`). It prompts for `sudo` to install packages; if interrupted, rerun it to pick up cleanly without redoing finished stages.
 
-The API is at `http://127.0.0.1:8096/v1` inside WSL, and normally at the same address on Windows. The key is in
-`tabbyAPI/api_tokens.yml`. Stop the server with `serve/stop_tabby.sh`.
+The OpenAI-compatible API listens at `http://127.0.0.1:8096/v1` inside WSL and is forwarded to the same localhost address on Windows. The API key lives in `tabbyAPI/api_tokens.yml`. Stop the server with `serve/stop_tabby.sh`.
 
-## Memory
+For `MODEL=qwen38`, `CTX`, `BATCH`, and extra TabbyAPI CLI flags work just like `serve/run_tabby.sh`. For `MODEL=glimmer` and `MODEL=inkling`, TabbyAPI ignores CLI flags alongside `--config`, so pass environment overrides instead (`CTX`, `BATCH`, `DRAFT`, `CHUNK`, `RESERVE`, `RECURRENT_CACHE`, `WSL_MEM_MAX`).
 
-**Windows sets aside 1 GB of its own memory for every GB allocated on the GPU.** This committed
-memory is limited to RAM plus page files, whether or not the page files are used, and Windows, WSL and the model share it.
+## Memory and WDDM
 
-When the limit is reached, allocations fail even though the GPU has free memory. PyTorch reports an out-of-memory error
-with several GB "free", and `dmesg` shows `dxgkio_make_resident: Ioctl failed: -12` or
-`dxgkio_create_allocation: Ioctl failed: -75`. Windows programs can crash too.
+Two Windows behaviors shape every WSL2 profile:
 
-**Aim for at least 60 GB of RAM plus page files.** In Windows, open *Advanced system settings > Performance > Advanced >
-Virtual memory* and set a custom size. It mostly backs reservations and is rarely written to, so it
-can go on a second drive. Don't rely on "System managed", which may not grow in time.
+### 1. Windows 1:1 GPU commit charge
 
-Linux's file cache counts as well, because WSL's memory belongs to Windows. Unpacking ROCm or downloading weights can
-fill it and bring Windows down, so `setup/setup_wsl2.sh` runs those steps under a cgroup limit.
-`serve/run_wsl2.sh` limits the server to 6 GB of RAM and won't start unless Windows has about 22 GB of commit free.
+**Windows reserves 1 GB of host commit memory for every GB allocated on the GPU.** Total commit is capped at physical RAM plus page files — whether or not the page file is actually written to — and Windows, WSL2, Linux's page cache, and the model all share it.
 
-Stop the server before you start a game or another GPU-heavy program.
+If commit runs out, GPU allocations fail even when VRAM looks free: PyTorch reports OOM with several GB unused, `dmesg` logs `dxgkio_make_resident: Ioctl failed: -12` or `dxgkio_create_allocation: Ioctl failed: -75`, and Windows apps or WSL itself can crash.
+
+- **Set a custom page file so RAM + page files ≥ 60 GB** (*Advanced system settings > Performance > Advanced > Virtual memory*). Do not rely on *System managed*, which often grows too slowly. Because commit is mostly reservation-only, placing the page file on a second drive works well.
+- `setup/setup_wsl2.sh` runs `apt`, `venv`, `build`, and `models` under systemd memory cgroups so unpacking ROCm or downloading weights cannot balloon Linux's page cache and knock Windows over.
+- `serve/run_wsl2.sh` caps server RAM (`6 GB` for Qwen3.8, `8 GB` for Muse-Glimmer/Inkling; override with `WSL_MEM_MAX`), trims `sysmem_recurrent_cache` to `1024 MiB`, and refuses to start unless Windows reports at least `22–24 GB` of commit free (`ALLOW_LOW_MEMORY=1` overrides).
+
+### 2. Windows WDDM VRAM reservation (~1.1 GiB)
+
+Unlike a headless Linux card (`57 MiB` idle), Windows WDDM reserves roughly **1.0–1.1 GiB** of VRAM for the desktop before WSL2 starts (`15,125 MiB` free of `16,192 MiB` on Windows 11 26300).
+
+- **Qwen3.8-27B** fits its full `96k` / 3-slot DFlash2 profile directly.
+- **Muse-Glimmer-1.5 (`3.0 bpw`)** trims context from `256k` to `128k` and `chunk_size` to `1024`, keeping DFlash2 and 2 slots.
+- **Inkling 2 Mini**'s native Linux defaults (`128k`, `chunk_size: 2048`, `autosplit_reserve: [768]`) OOM at layer 26/30 under WDDM. `serve/run_wsl2.sh` defaults it to `CTX=64k BATCH=1 DRAFT=mtp CHUNK=1024 RESERVE=512`, which loads cleanly and holds `121–124 tok/s`.
+
+Stop the server (`serve/stop_tabby.sh`) before launching a game or other GPU-heavy Windows app.
+
+## Benchmarks
+
+Captured on Windows 11 Pro (`10.0.26300`), Ryzen 7 9700X, 32 GB RAM (`58.9 GiB` total commit), RX 9070 XT (`15,125 MiB` free under WDDM), Adrenalin `32.0.32031.5009`, WSL `3.0.5.0` (kernel `6.18.58.1`), Ubuntu `24.04.5 LTS`, ROCm `7.2.1`, `librocdxg 1.2.0`, PyTorch `2.13.0+rocm7.2`, ExLlamaV3 `7c6c5b1f` + 6 RDNA4 patches. `bench/test_wmma_gemv.py` passed with `5.6e-06` worst relative error. Full logs and Jesse O'Brien's Ubuntu 22.04 measurements are in [notes/measurements.md](../notes/measurements.md#windows-11-wsl2-2026-12-20).
+
+| Profile | Load / commit left | Decode (tok/s) | Prefill / recall |
+|:---|:---|---:|:---|
+| **Qwen3.8-27B** (96k, 3 slots, DFlash2) | `20 s` / `14 GB` of `58 GB` | **154.2–158.4** code<br>**63.6–70.2** prose | **1,782–1,830** (`7.7k–29.4k`)<br>`context_bench.py`: **4/4 recall** up to `95.6k` (`1,107` prefill / `117.7` decode) |
+| **Muse-Glimmer-1.5** (`3.0 bpw`, 128k, 2 slots, DFlash2) | `13–20 s` / `13 GB` of `58 GB` | **102.9–114.8** code (`low`) | `0.23 s` warm TTFT (`115 s` cold Triton JIT on very first prompt) |
+| **Inkling 2 Mini** (64k, 1 slot, MTP, `CHUNK=1024`, `RESERVE=512`) | `56 s` / `15 GB` of `58 GB` | **121.0–123.7** warm code (`44.6` cold) | Default native Linux config OOMs at 87% under WDDM; WSL2 defaults fit cleanly |
 
 ## Problems
 
 | Symptom | What to check |
 |---|---|
-| `/dev/dxg` is missing | Update the AMD driver, run `wsl --update` in PowerShell, then `wsl --shutdown`. |
-| `rocminfo` finds no GPU in your own shell | `export HSA_ENABLE_DXG_DETECTION=1`. The repo's scripts set it through `setup/env.sh`. |
-| PyTorch aborts while looking for GPUs | `export ROCPROFILER_REGISTER_ENABLED=0`, also set by `setup/env.sh`. |
-| Out of memory with GPU memory free | Windows is out of commit. See [Memory](#memory). |
-| WSL stops during the install | The same cause. Close other programs and run the setup script again; it repairs interrupted package installs. |
-| `df` shows about 1 TB free | That's the virtual disk's maximum size. Check the Windows drive, as the setup script does. |
-| Need disk space back | Clear the pip and apt caches, several GB after an install, with `rm -rf ~/.cache/pip` and `sudo apt clean`. The virtual disk file on Windows doesn't shrink by itself. |
+| `/dev/dxg` is missing | Update the Windows AMD Adrenalin driver, run `wsl --update` then `wsl --shutdown` in PowerShell. |
+| `rocminfo` finds no GPU in your own shell | `export HSA_ENABLE_DXG_DETECTION=1`. The repo scripts set this via `setup/env.sh`. |
+| PyTorch aborts while probing GPUs | `export ROCPROFILER_REGISTER_ENABLED=0` (also set by `setup/env.sh`). On newer wheels (`2.13.0+rocm7.2`), `stage_torchfix` usually passes without replacing `libhsa-runtime64`. |
+| Out of memory with VRAM still free | Windows is out of commit charge. Raise your custom page file and see [Memory and WDDM](#memory-and-wddm). |
+| Inkling or Glimmer fails at load (`Insufficient VRAM in split`) | Windows WDDM reserves `~1.1 GiB` VRAM. Use `serve/run_wsl2.sh` defaults or lower `CTX`, `CHUNK=1024`, and `RESERVE=512`. Close GPU-accelerated Windows apps (browsers, games, overlays). |
+| First request takes 1–2 minutes | Cold Triton JIT compilation on a fresh cache. Subsequent requests drop to sub-second TTFT. |
+| WSL crashes mid-install | Out of Windows commit. Close other Windows apps and rerun `setup/setup_wsl2.sh` — it repairs interrupted `dpkg` state automatically. |
+| `df` reports ~1 TB free | That is the virtual disk ceiling. Check actual free space on the Windows drive (as `setup_wsl2.sh preflight` does). |
+| Reclaiming Windows disk space | `setup_wsl2.sh` avoids caching `.deb` and pip wheels, but the `.vhdx` does not auto-shrink after deleting files. After freeing space inside WSL, run `wsl --shutdown` and compact the VHDX (or enable sparse mode with `wsl --manage <Distro> --set-sparse true`). |

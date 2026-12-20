@@ -48,7 +48,7 @@ uv python install 3.12 && export PYTHON=$(uv python find 3.12)
 
 ### Windows
 
-Use [WSL2](wsl2.md). We haven't tested native Windows, where ROCm still has open `gfx1201` issues.
+Use [WSL2](wsl2.md) (verified on Windows 11 with Qwen3.8-27B, Muse-Glimmer-1.5 `3.0 bpw`, and Inkling 2 Mini). We haven't tested native Windows, where ROCm still has open `gfx1201` issues.
 
 ## Startup failures
 
