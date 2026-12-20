@@ -117,6 +117,7 @@ stage_rocm() {
 
 stage_rocdxg() {
     say "librocdxg $ROCDXG_VER"
+    local replace=0
     if [ "$(dpkg-query -W -f '${db:Status-Abbrev}' rocdxg-roct 2>/dev/null | tr -d ' ')" = ii ]; then
         local ver
         ver=$(dpkg-query -W -f '${Version}' rocdxg-roct 2>/dev/null || true)
@@ -125,11 +126,16 @@ stage_rocdxg() {
             return
         fi
         warn "rocdxg-roct $ver is installed, replacing with $ROCDXG_VER"
+        replace=1
     fi
     local tmp; tmp=$(mktemp -d)
     curl -fL --connect-timeout 15 --retry 3 --retry-delay 2 -o "$tmp/rocdxg-roct.deb" \
         "https://github.com/ROCm/librocdxg/releases/download/v$ROCDXG_VER/rocdxg-roct_${ROCDXG_VER}_amd64.deb"
-    apt_install "$tmp/rocdxg-roct.deb"
+    if [ "$replace" -eq 1 ]; then
+        apt_install --allow-downgrades "$tmp/rocdxg-roct.deb"
+    else
+        apt_install "$tmp/rocdxg-roct.deb"
+    fi
     rm -rf "$tmp"
 }
 

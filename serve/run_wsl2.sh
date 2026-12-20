@@ -37,16 +37,54 @@ case ${MODEL:-qwen38} in
         cmd=("$ROOT/serve/run_tabby_inkling.sh" "$@") ;;
     *) die "MODEL must be qwen38, glimmer, or inkling, not $MODEL" ;;
 esac
-[[ $gb =~ ^[1-9][0-9]*$ ]] || die "WSL_MEM_MAX should be a number of GB, not $gb"
+[[ $gb =~ ^[1-9][0-9]{0,4}$ ]] || die "WSL_MEM_MAX should be a number of GB, not $gb"
 
-# Resolve the port TabbyAPI will actually listen on: active config's network.port, plus --port/-p for qwen38
-# (glimmer/inkling use --config, where TabbyAPI ignores CLI flags and those launchers reject extra arguments).
+# Resolve the port TabbyAPI will actually listen on: tabbyAPI/config.yml overlaid by the active profile config's
+# network.port (matching TabbyAPI's --config merge), plus --port/-p for qwen38 (glimmer/inkling reject extra CLI args).
 port=8096
-if [ -f "$cfg" ]; then
-    cfg_port=$(awk '/^network:/{in_net=1; next} /^[^[:space:]#]/{in_net=0} in_net && /^  port:[[:space:]]*/{sub(/^  port:[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit}' "$cfg")
+base_cfg=${TABBY_TREE:-${TABBY_DIR:-$ROOT/tabbyAPI}}/config.yml
+py=${VENV:-$ROOT/.venv}/bin/python
+[ -x "$py" ] || py=python3
+if [ -f "$base_cfg" ] || [ -f "$cfg" ]; then
+    cfg_port=$("$py" - "$base_cfg" "$cfg" <<'PY'
+import sys
+try:
+    import yaml
+except ImportError:
+    sys.exit(2)
+port = None
+seen = set()
+for path in sys.argv[1:]:
+    if not path or path in seen:
+        continue
+    seen.add(path)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except FileNotFoundError:
+        continue
+    if isinstance(data, dict) and isinstance(data.get("network"), dict) and "port" in data["network"]:
+        val = data["network"]["port"]
+        if val is not None:
+            port = val
+if port is not None:
+    if isinstance(port, bool):
+        sys.exit(3)
+    s = str(port).strip()
+    if not s.isdigit() or not (1 <= int(s) <= 65535):
+        sys.exit(3)
+    print(int(s))
+PY
+    ) || {
+        rc=$?
+        [ "$rc" -eq 2 ] && die "PyYAML is required to parse $cfg (install .venv with setup/setup_wsl2.sh)"
+        [ "$rc" -eq 3 ] && die "invalid network.port in $cfg"
+        die "failed to parse network.port from $cfg"
+    }
     [ -n "$cfg_port" ] && port=$cfg_port
 fi
 if [ "${MODEL:-qwen38}" = qwen38 ]; then
+    [ -n "${TABBY_NETWORK_PORT:-}" ] && port=$TABBY_NETWORK_PORT
     for ((i = 1; i <= $#; i++)); do
         case ${!i} in
             --port=*) port=${!i#--port=} ;;
@@ -58,7 +96,7 @@ if [ "${MODEL:-qwen38}" = qwen38 ]; then
         esac
     done
 fi
-[[ $port =~ ^[1-9][0-9]*$ ]] && [ "$port" -le 65535 ] || die "invalid server port: $port"
+[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -le 65535 ] || die "invalid server port: $port"
 
 # A second server would load the model again and could exhaust Windows' memory before it noticed the port is taken
 if curl -fsS -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
@@ -66,13 +104,13 @@ if curl -fsS -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
 fi
 
 # Windows commits a GB of its own memory for every GB allocated on the GPU (up to 16), on top of the server's RAM
-need=$(( 16 + gb )) limit='' free=''
-read -r limit free < <(win_commit) || true
-if ! [[ $limit =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]]; then
+need=$(( 16 + gb )) limit='' free='' extra=''
+read -r limit free extra < <(win_commit) || true
+if ! [[ -z $extra && $limit =~ ^[1-9][0-9]{0,5}$ && $free =~ ^[0-9]{1,6}$ ]] || (( 10#$free > 10#$limit )); then
     echo "run_wsl2.sh: couldn't read Windows' free commit memory (needs about $need GB)." >&2
     [ "${ALLOW_LOW_MEMORY:-}" = 1 ] || die "stopped (ALLOW_LOW_MEMORY=1 starts anyway)"
-elif [ "$free" -lt "$need" ]; then
-    echo "run_wsl2.sh: Windows has $free GB of its $limit GB memory limit free; this needs about $need GB." >&2
+elif (( 10#$free < need )); then
+    echo "run_wsl2.sh: Windows has $((10#$free)) GB of its $limit GB memory limit free; this needs about $need GB." >&2
     echo "  Close other programs, run 'wsl --shutdown' in PowerShell, or enlarge the page file (docs/wsl2.md, Memory)." >&2
     [ "${ALLOW_LOW_MEMORY:-}" = 1 ] || die "stopped (ALLOW_LOW_MEMORY=1 starts anyway)"
 fi
