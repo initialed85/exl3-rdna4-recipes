@@ -15,7 +15,7 @@ The two decode columns show how fast the model generated code with greedy decodi
 
 ## Set up once
 
-**Docker or Podman.** Replace `| bash` in the [installer command](../README.md#container-no-host-rocm-or-python-needed) with `| MODEL=qwen38 bash`
+**Docker or Podman.** Replace `| bash` in the [installer command](../README.md#container) with `| MODEL=qwen38 bash`
 or `| MODEL=inkling bash`. If you already have a clone, use [`container/run.sh`](../container/README.md#run) instead.
 The launcher downloads the selected weights and replaces the running container.
 
