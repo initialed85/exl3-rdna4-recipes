@@ -40,7 +40,7 @@ esac
 [[ $gb =~ ^[1-9][0-9]{0,4}$ ]] || die "WSL_MEM_MAX should be a number of GB, not $gb"
 
 # Resolve the port TabbyAPI will actually listen on: tabbyAPI/config.yml overlaid by the active profile config's
-# network.port (matching TabbyAPI's --config merge), plus --port/-p for qwen38 (glimmer/inkling reject extra CLI args).
+# network.port (matching TabbyAPI's --config merge), plus --port for qwen38 (glimmer/inkling reject extra CLI args).
 port=8096
 base_cfg=${TABBY_TREE:-${TABBY_DIR:-$ROOT/tabbyAPI}}/config.yml
 py=${VENV:-$ROOT/.venv}/bin/python
@@ -88,7 +88,7 @@ if [ "${MODEL:-qwen38}" = qwen38 ]; then
     for ((i = 1; i <= $#; i++)); do
         case ${!i} in
             --port=*) port=${!i#--port=} ;;
-            --port|-p)
+            --port)
                 j=$((i + 1))
                 [ "$j" -le $# ] || die "${!i} requires a port number"
                 port=${!j}
@@ -104,9 +104,13 @@ if curl -fsS -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
 fi
 
 # Windows commits a GB of its own memory for every GB allocated on the GPU (up to 16), on top of the server's RAM
-need=$(( 16 + gb )) limit='' free='' extra=''
-read -r limit free extra < <(win_commit) || true
-if ! [[ -z $extra && $limit =~ ^[1-9][0-9]{0,5}$ && $free =~ ^[0-9]{1,6}$ ]] || (( 10#$free > 10#$limit )); then
+need=$(( 16 + gb )) limit='' free=''
+commit_out=$(win_commit || true)
+if [[ $commit_out != *$'\n'* && $commit_out =~ ^[[:space:]]*([1-9][0-9]{0,5})[[:space:]]+([0-9]{1,6})[[:space:]]*$ ]] \
+   && (( 10#${BASH_REMATCH[2]} <= 10#${BASH_REMATCH[1]} )); then
+    limit=${BASH_REMATCH[1]} free=${BASH_REMATCH[2]}
+fi
+if [ -z "$limit" ]; then
     echo "run_wsl2.sh: couldn't read Windows' free commit memory (needs about $need GB)." >&2
     [ "${ALLOW_LOW_MEMORY:-}" = 1 ] || die "stopped (ALLOW_LOW_MEMORY=1 starts anyway)"
 elif (( 10#$free < need )); then
