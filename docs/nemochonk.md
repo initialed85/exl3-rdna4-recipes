@@ -1,6 +1,6 @@
 # NemoChonk-Nano-95B-A7B on 16 GB VRAM + 32 GB RAM
 
-[Quick start](#quick-start) · [Reasoning effort](#reasoning-effort-use-low) · [Benchmarks](#benchmarks) · [DFlash2 drafter](#dflash2-drafter-quantization) · [Why 118–129 tok/s](#why-it-runs-at-118129-toks) · [Credits](#credits)
+[Quick start](#quick-start) · [Reasoning effort](#reasoning-effort-use-low) · [Benchmarks](#benchmarks) · [DFlash2 drafter](#dflash2-drafter-quantization) · [Silicon roofline](#silicon-roofline) · [Credits](#credits)
 
 **NemoChonk-Nano-95B-A7B-Preview** (Mistral 5 Nano) is a 95.2B-total / 6.7B-active hybrid MoE multimodal reasoning model combining 3-stream WideResidual connections, Gated DeltaProduct linear attention, NoPE Sparse MQA, 512 routed experts per layer, an MTP head, and Pixtral Vision.
 
@@ -134,7 +134,7 @@ On diverse workloads at `128k` (`SPLIT=336`), `DFlash2 EXL3 4.0 bpw` (`dyn15 c=0
 
 ---
 
-## Why it runs at 118–129 tok/s
+## Silicon roofline
 
 Both chips on the test machine are running at their measured physical roofs:
 
