@@ -1,0 +1,360 @@
+From 7c9e3b2c25fa7e75c52cec1e107b005581aac1e8 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:09:24 +0530
+Subject: [PATCH 16/28] moe_cpu: global-greedy heterogeneous per-layer GPU/CPU
+ split
+
+Replace uniform per-layer split with an exact byte-budget global-greedy
+allocator (plan_heterogeneous_cpu_split, gated by EXL3_MOE_SPLIT_BALANCE=1)
+that ranks every layer's next expert by (topk * p_l[g]) / bpe_l using saved
+expert-frequency profiles. On NemoChonk-95B SC2.60bpw (SPLIT=368, matched
+VRAM 13.6 GiB, 0 retries), GPU expert counts adapt from [95..205] across the
+28 MoE layers:
+- DFlash2 EXL3 4.0bpw dyn15: 95.1 -> 103.9 tok/s bs1 (+9.3%), 110.2 -> 121.5 bs2 (+10.3%)
+- MTP dyn3 sh64k: 106.3 -> 111.9-113.6 tok/s bs1 (+5.3-6.9%), 122.5 -> 133.3-133.7 bs2 (+8.8-9.1%)
+Also adds 3 unit tests in tests/moe_cpu/test_split_balance.py.
+---
+ exllamav3/model/model_ls.py               |   5 +
+ exllamav3/modules/block_sparse_mlp_cpu.py | 156 ++++++++++++++++++++++
+ tests/moe_cpu/test_split_balance.py       | 135 +++++++++++++++++++
+ 3 files changed, 296 insertions(+)
+ create mode 100644 tests/moe_cpu/test_split_balance.py
+
+diff --git a/exllamav3/model/model_ls.py b/exllamav3/model/model_ls.py
+index 9ccdaa61..dad32bcd 100644
+--- a/exllamav3/model/model_ls.py
++++ b/exllamav3/model/model_ls.py
+@@ -95,6 +95,8 @@ class Model_LSMixin(ABC):
+         verbose: bool,
+         attached_modules: dict[int, list] | None = None,
+     ):
++        from ..modules.block_sparse_mlp_cpu import plan_heterogeneous_cpu_split
++        plan_heterogeneous_cpu_split(config, modules)
+         pin = config.infer_params.vision_pinned and getattr(self, "component", "text") == "vision"
+         with ProgressBar(f"Loading" if progressbar else None, len(modules)) as progress:
+             for idx, module in enumerate(modules):
+@@ -270,6 +272,9 @@ class Model_LSMixin(ABC):
+         autosplit_margin = int(os.environ.get("EXL3_AUTOSPLIT_MARGIN_MB", 256)) << 20
+         autosplit_prepare = os.environ.get("EXL3_AUTOSPLIT_PREPARE", "1") != "0"
+ 
++        from ..modules.block_sparse_mlp_cpu import plan_heterogeneous_cpu_split
++        plan_heterogeneous_cpu_split(config, modules)
++
+         # Modules the architecture pins to one device (caps["attn_device"]: attention layers that read
+         # K/V pools and selections owned by earlier layers) load first, all on the attention device, and
+         # the main loop below leaves them where they are: Module.load skips a placed child, and a block
+diff --git a/exllamav3/modules/block_sparse_mlp_cpu.py b/exllamav3/modules/block_sparse_mlp_cpu.py
+index 0177638d..be56dc1d 100644
+--- a/exllamav3/modules/block_sparse_mlp_cpu.py
++++ b/exllamav3/modules/block_sparse_mlp_cpu.py
+@@ -469,6 +469,159 @@ def _split_promote_verify(m, t):
+                 f"demote verify failed: {key}.{an} (arena)"
+ 
+ 
++def _expert_bytes_from_header(m) -> int | None:
++    """Exact VRAM bytes of one routed expert in module `m` from safetensors header metadata
++    (no tensor reads). Returns None if the layer is not EXL3-mul1 or headers are missing."""
++    stc = m.config.stc
++    probe = ([m.gates[0]] if m.gated else []) + [m.ups[0], m.downs[0]]
++    total = 0
++    for l in probe:
++        if (l.key + ".mul1") not in stc.tensor_file_map:
++            return None
++        info = stc.list_tensors(l.key).get(l.key + ".trellis")
++        if info is None:
++            return None
++        shp = info["shape"]
++        if len(shp) != 3 or trellis_rate(shp[2]) is None:
++            return None
++        # trellis (int16) + suh (fp16) + svh (fp16)
++        k_dim, n_dim = shp[0] * 16, shp[1] * 16
++        total += shp[0] * shp[1] * shp[2] * 2 + (k_dim + n_dim) * 2
++    return total
++
++
++def plan_heterogeneous_cpu_split(config, modules):
++    """Allocate per-layer GPU/CPU expert splits globally across all eligible MoE layers of the
++    current component to minimize expected CPU-routed bytes under the exact same total GPU
++    expert VRAM budget as uniform `moe_cpu_split`.
++
++    When saved expert frequency stats exist (either EXL3_MOE_CPU_SPLIT_STATS or the persistent
++    profile in EXPERT_STATS_DIR) and EXL3_MOE_SPLIT_BALANCE != "0", layers with flatter routing
++    distributions (more tail probability mass) receive more GPU expert slots while highly skewed
++    layers donate redundant cold GPU slots. Falls back cleanly to uniform `split_k` whenever
++    stats are unavailable, `EXL3_MOE_CPU_SPLIT_LAYERS` is set, or fewer than 2 layers qualify."""
++    import heapq
++    import json
++
++    ip = config.infer_params
++    comp = getattr(ip, "moe_cpu_component", "text")
++    plans = getattr(ip, "moe_cpu_split_plan", None)
++    if plans is None:
++        plans = {}
++        ip.moe_cpu_split_plan = plans
++    plans.pop(comp, None)
++
++    budget, split_k = cpu_budget(ip)
++    if split_k <= 0 or budget > 0:
++        return
++    if os.environ.get("EXL3_MOE_SPLIT_BALANCE", "1") == "0":
++        return
++    if int(os.environ.get("EXL3_MOE_CPU_SPLIT_LAYERS", 0)) > 0:
++        return
++
++    # Collect eligible BlockSparseMLP_CPU submodules belonging to this component's module list
++    eligible = []
++    seen = set()
++    for root in modules:
++        for m in root:
++            if id(m) in seen:
++                continue
++            seen.add(id(m))
++            if (
++                isinstance(m, BlockSparseMLP_CPU)
++                and m.cpu_split_first is None
++                and not m.cpu_offload
++                and not getattr(m, "tid2eid_key", None)
++                and m.num_experts > 1
++                and m._cpu_incompatible(split = True) is None
++            ):
++                eligible.append(m)
++    if len(eligible) < 2:
++        return
++
++    # Load routing frequency stats (explicit override file or saved per-model profile)
++    stats_path = os.environ.get("EXL3_MOE_CPU_SPLIT_STATS")
++    explicit_stats = None
++    if stats_path:
++        try:
++            with open(stats_path) as f:
++                explicit_stats = json.load(f)
++            if isinstance(explicit_stats, dict) and "layers" in explicit_stats and isinstance(explicit_stats["layers"], dict):
++                explicit_stats = explicit_stats["layers"]
++        except (OSError, ValueError):
++            explicit_stats = None
++    profile_cache = {}
++
++    dynamic = os.environ.get("EXL3_MOE_CPU_SWAP", "1") != "0"
++    spares_cfg = max(0, int(os.environ.get("EXL3_MOE_CPU_PROMOTE", 4))) if (
++        dynamic and getattr(ip, "moe_cpu_pinned_arena", False)
++    ) else 0
++    floor_env = max(0, int(os.environ.get("EXL3_MOE_SPLIT_MIN_GPU", 0)))
++
++    items = []  # (module, E, eff_split, bpe, sorted_expected_hits_per_tok, min_gpu)
++    for m in eligible:
++        E = m.num_experts
++        if explicit_stats is not None:
++            counts = explicit_stats.get(m.key)
++        else:
++            if E not in profile_cache:
++                profile_cache[E] = _expert_stats_load(config, E)
++            counts = profile_cache[E].get(m.key)
++        if not counts or len(counts) != E:
++            continue
++        tot = float(sum(counts))
++        if tot <= 0.0:
++            continue
++        bpe = _expert_bytes_from_header(m)
++        if not bpe:
++            continue
++        eff_split = min(split_k, E - 1)
++        uni_gpu = E - eff_split
++        topk = float(getattr(m, "num_experts_per_tok", 1) or 1)
++        p_sorted = sorted((topk * (float(c) / tot) for c in counts), reverse = True)
++        min_gpu = min(max(1, spares_cfg + 1, floor_env), uni_gpu, E - 1)
++        items.append((m, E, eff_split, bpe, p_sorted, min_gpu))
++
++    if len(items) < 2:
++        return
++
++    total_gpu_bytes = sum((E - eff_split) * bpe for _, E, eff_split, bpe, _, _ in items)
++    g = [it[5] for it in items]
++    used_bytes = sum(g[i] * items[i][3] for i in range(len(items)))
++    rem_bytes = total_gpu_bytes - used_bytes
++
++    # Global greedy: always assign the next GPU expert slot to the layer with maximum
++    # marginal expected CPU hits saved per VRAM byte (p_sorted[g] / bpe).
++    heap = []
++    for i, (_, E, _, bpe, p_sorted, _) in enumerate(items):
++        if g[i] < E - 1 and bpe <= rem_bytes:
++            gain = p_sorted[g[i]]
++            heapq.heappush(heap, (-gain / bpe, -gain, i))
++
++    while heap:
++        _, _, i = heapq.heappop(heap)
++        _, E, _, bpe, p_sorted, _ = items[i]
++        if g[i] >= E - 1 or bpe > rem_bytes:
++            continue
++        g[i] += 1
++        rem_bytes -= bpe
++        if g[i] < E - 1 and bpe <= rem_bytes:
++            gain = p_sorted[g[i]]
++            heapq.heappush(heap, (-gain / bpe, -gain, i))
++
++    plan = {}
++    for i, (m, E, _, _, _, _) in enumerate(items):
++        plan[m.key] = E - g[i]
++    plans[comp] = plan
++
++    used_gb = (total_gpu_bytes - rem_bytes) / (1 << 30)
++    budget_gb = total_gpu_bytes / (1 << 30)
++    avg_gpu = sum(g) / len(g)
++    avg_cpu = sum(items[i][1] - g[i] for i in range(len(items))) / len(items)
++    print(f" -- CPU split balanced (global-greedy, {len(items)} layers, avg CPU {avg_cpu:.1f} / GPU {avg_gpu:.1f}, "
++          f"GPU range [{min(g)}..{max(g)}], VRAM {used_gb:.2f}/{budget_gb:.2f} GiB)")
++
++
+ def cpu_budget(infer_params) -> tuple[int, int]:
+     """CPU expert budget of the component being loaded (infer_params.moe_cpu_component), as (whole layers, tail
+     experts per layer): the main model's own settings, or the draft ones for any other component sharing the config
+@@ -564,6 +717,9 @@ class BlockSparseMLP_CPU:
+         comp = getattr(ip, "moe_cpu_component", "text")
+         budget, split_k = cpu_budget(ip)
+         assert not (budget and split_k), _EXCLUSIVE
++        plan = getattr(ip, "moe_cpu_split_plan", None)
++        if plan and comp in plan and self.key in plan[comp]:
++            split_k = plan[comp][self.key]
+         split_layers = int(os.environ.get("EXL3_MOE_CPU_SPLIT_LAYERS", 0))
+         if split_layers and getattr(ip, "moe_cpu_split_assigned", 0) >= split_layers:
+             split_k = 0
+diff --git a/tests/moe_cpu/test_split_balance.py b/tests/moe_cpu/test_split_balance.py
+new file mode 100644
+index 00000000..016ef947
+--- /dev/null
++++ b/tests/moe_cpu/test_split_balance.py
+@@ -0,0 +1,135 @@
++"""Unit tests for global-greedy heterogeneous per-layer CPU MoE split planning."""
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from exllamav3.modules.block_sparse_mlp_cpu import (
++    BlockSparseMLP_CPU,
++    plan_heterogeneous_cpu_split,
++)
++
++pytestmark = [pytest.mark.nogpu]
++
++
++class _FakeSTC:
++    def __init__(self, shapes):
++        self._shapes = shapes
++        self.tensor_file_map = {f"{k}.mul1": "f" for k in shapes}
++
++    def list_tensors(self, prefix):
++        return {f"{prefix}.trellis": {"shape": self._shapes[prefix]}}
++
++
++class _FakeMoE(BlockSparseMLP_CPU):
++    def __init__(self, config, key, E, topk, K_u=2.5, K_d=2.5, gated=False):
++        self.config = config
++        self.key = key
++        self.num_experts = E
++        self.num_local_experts = E
++        self.num_experts_per_tok = topk
++        self.routing_first = None
++        self.gated = gated
++        self.activation_fn = "clamped_relu2" if not gated else "silu"
++        self.tid2eid_key = None
++        self.gates = [SimpleNamespace(key=f"{key}.g0")] if gated else []
++        self.ups = [SimpleNamespace(key=f"{key}.u0")]
++        self.downs = [SimpleNamespace(key=f"{key}.d0")]
++        self._cpu_init_state()
++
++    def __iter__(self):
++        yield self
++
++
++def _make_config(tmp_path, shapes, split_k):
++    ip = SimpleNamespace(
++        moe_cpu_component="text",
++        moe_cpu_offload=0,
++        draft_moe_cpu_offload=0,
++        moe_cpu_split=split_k,
++        draft_moe_cpu_split=0,
++        moe_cpu_pinned_arena=False,
++    )
++    return SimpleNamespace(
++        directory=str(tmp_path),
++        infer_params=ip,
++        stc=_FakeSTC(shapes),
++    )
++
++
++def test_global_greedy_balances_skew_and_conserves_budget(tmp_path, monkeypatch):
++    E = 64
++    shapes = {}
++    for li in range(3):
++        shapes[f"L{li}.u0"] = [48, 256, 40]   # K=2.5
++        shapes[f"L{li}.d0"] = [256, 48, 40]
++    cfg = _make_config(tmp_path, shapes, split_k=44)  # avg GPU = 20/64, total = 60 slots
++    mods = [_FakeMoE(cfg, f"L{li}", E, topk=8) for li in range(3)]
++
++    # L0: nearly uniform (flat -> needs more GPU slots)
++    # L1: medium skew
++    # L2: extreme skew (top 8 hold 99% of mass -> should donate slots to L0)
++    stats = {
++        "L0": [100.0 - 0.5 * i for i in range(E)],
++        "L1": [1000.0 / (i + 1) ** 1.3 for i in range(E)],
++        "L2": [1000.0 if i < 8 else 0.5 for i in range(E)],
++    }
++    sp = tmp_path / "stats.json"
++    sp.write_text(json.dumps({"layers": stats}))
++    monkeypatch.setenv("EXL3_MOE_CPU_SPLIT_STATS", str(sp))
++    monkeypatch.setenv("EXL3_MOE_SPLIT_BALANCE", "1")
++    monkeypatch.delenv("EXL3_MOE_CPU_SPLIT_LAYERS", raising=False)
++
++    plan_heterogeneous_cpu_split(cfg, mods)
++    plan = cfg.infer_params.moe_cpu_split_plan["text"]
++    gpus = [E - plan[f"L{li}"] for li in range(3)]
++
++    # Exact total GPU slot conservation
++    assert sum(gpus) == 3 * (E - 44)
++    # Flat layer L0 gets strictly more GPU slots than skewed layer L2
++    assert gpus[0] > gpus[1] > gpus[2]
++    assert gpus[2] >= 8 and gpus[2] <= 12
++    assert all(1 <= g <= E - 1 for g in gpus)
++
++
++def test_global_greedy_mixed_bitrate_byte_budget(tmp_path, monkeypatch):
++    E = 32
++    # L0 is K=2 (cheaper per expert), L1 is K=4 (2x bytes per expert), same flat distribution
++    shapes = {
++        "L0.u0": [48, 256, 32], "L0.d0": [256, 48, 32],
++        "L1.u0": [48, 256, 64], "L1.d0": [256, 48, 64],
++    }
++    cfg = _make_config(tmp_path, shapes, split_k=22)  # avg GPU = 10
++    mods = [_FakeMoE(cfg, f"L{li}", E, topk=4) for li in range(2)]
++    stats = {
++        "L0": [100.0 - i for i in range(E)],
++        "L1": [100.0 - i for i in range(E)],
++    }
++    sp = tmp_path / "stats.json"
++    sp.write_text(json.dumps({"layers": stats}))
++    monkeypatch.setenv("EXL3_MOE_CPU_SPLIT_STATS", str(sp))
++    monkeypatch.setenv("EXL3_MOE_SPLIT_BALANCE", "1")
++
++    plan_heterogeneous_cpu_split(cfg, mods)
++    plan = cfg.infer_params.moe_cpu_split_plan["text"]
++    g0, g1 = E - plan["L0"], E - plan["L1"]
++    # Cheaper K=2 layer has ~2x hits/byte, so it gets strictly more GPU experts while staying within byte budget
++    assert g0 > g1
++    bpe0 = 48 * 256 * 32 * 4 + (768 + 4096) * 4
++    bpe1 = 48 * 256 * 64 * 4 + (768 + 4096) * 4
++    assert g0 * bpe0 + g1 * bpe1 <= 10 * bpe0 + 10 * bpe1
++
++
++def test_balance_disabled_env(tmp_path, monkeypatch):
++    E = 32
++    shapes = {f"L{li}.u0": [48, 256, 40] for li in range(2)}
++    shapes.update({f"L{li}.d0": [256, 48, 40] for li in range(2)})
++    cfg = _make_config(tmp_path, shapes, split_k=20)
++    mods = [_FakeMoE(cfg, f"L{li}", E, topk=4) for li in range(2)]
++    sp = tmp_path / "stats.json"
++    sp.write_text(json.dumps({"layers": {"L0": [1.0] * E, "L1": [100.0] + [1.0] * (E - 1)}}))
++    monkeypatch.setenv("EXL3_MOE_CPU_SPLIT_STATS", str(sp))
++    monkeypatch.setenv("EXL3_MOE_SPLIT_BALANCE", "0")
++
++    plan_heterogeneous_cpu_split(cfg, mods)
++    assert "text" not in cfg.infer_params.moe_cpu_split_plan

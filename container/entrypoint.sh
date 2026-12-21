@@ -16,9 +16,14 @@
 #                    over config.yml, through serve/run_tabby_glimmer.sh; alias glimmer30); glimmer35 is the 3.5 bpw
 #                    quant at 128k (QUANT=3.5). CTX=<n>k, BATCH=<n>, DRAFT=none|dflash2 and VISION=0|1 change them,
 #                    and TabbyAPI arguments are refused
+#   nemochonk        NemoChonk-Nano-95B-A7B EXL3 SC2.60bpw (256k, 368/512 CPU experts, MTP dyn3 c=0.55 + sparse_draft_head,
+#                    Pixtral vision in host RAM, low-default effort template; container/config.nemochonk.yml over
+#                    config.yml, through serve/run_tabby_nemochonk.sh). CTX=<n>k, BATCH=<n>, SPLIT=<n> (0-511),
+#                    CHUNK=<n> (256-8192), VISION=0|1, DRAFT=mtp|mtp-d2|mtp-d1|dflash2|dflash2-bf16|none, PINNED=0|1,
+#                    and BALANCE=0|1 change it, and TabbyAPI arguments are refused
 # Defaults: models in /models, port 8096, no API key (the container is meant to sit behind a gateway or a port
 # published on 127.0.0.1 only).
-#   entrypoint.sh download [qwen4|qwen4-main|qwen38|qwen|inkling|glimmer|glimmer-main|glimmer35|glimmer35-main]
+#   entrypoint.sh download [qwen4|qwen4-main|qwen38|qwen|inkling|glimmer|glimmer-main|glimmer35|glimmer35-main|nemochonk|nemochonk-draft|nemochonk-all]
 #                                            download the model(s) into /models instead (mount it writable;
 #                                            defaults to $MODEL, i.e. qwen4; container/run.sh does this)
 set -euo pipefail
@@ -28,17 +33,25 @@ MODEL_RAW=${MODEL:-qwen4}
 MODEL=$MODEL_RAW
 [ "$MODEL" = qwen38 ] && MODEL=qwen
 [ "$MODEL" = glimmer30 ] && MODEL=glimmer
-case $MODEL in qwen4|qwen|inkling|glimmer|glimmer35) ;; *) echo "entrypoint: MODEL should be qwen4, qwen38 (or qwen), inkling, glimmer or glimmer35, not $MODEL_RAW" >&2; exit 2 ;; esac
-# Qwen4's settings, refused elsewhere rather than silently ignored (VISION also applies to Muse-Glimmer)
+case $MODEL in qwen4|qwen|inkling|glimmer|glimmer35|nemochonk) ;; *) echo "entrypoint: MODEL should be qwen4, qwen38 (or qwen), inkling, glimmer, glimmer35 or nemochonk, not $MODEL_RAW" >&2; exit 2 ;; esac
+# Model-specific settings, refused elsewhere rather than silently ignored
 if [ "$MODEL" != qwen4 ]; then
-    for v in SPLIT NGRAM_RAM PINNED; do
-        [ -z "${!v:-}" ] || { echo "entrypoint: $v only applies to MODEL=qwen4, not MODEL=$MODEL_RAW" >&2; exit 2; }
-    done
-    case $MODEL in
-        glimmer | glimmer35) ;;
-        *) [ -z "${VISION:-}" ] || { echo "entrypoint: VISION only applies to MODEL=qwen4, glimmer or glimmer35, not MODEL=$MODEL_RAW" >&2; exit 2; } ;;
-    esac
+    [ -z "${NGRAM_RAM:-}" ] || { echo "entrypoint: NGRAM_RAM only applies to MODEL=qwen4, not MODEL=$MODEL_RAW" >&2; exit 2; }
 fi
+if [ "$MODEL" != qwen4 ] && [ "$MODEL" != nemochonk ]; then
+    for v in SPLIT PINNED; do
+        [ -z "${!v:-}" ] || { echo "entrypoint: $v only applies to MODEL=qwen4 or nemochonk, not MODEL=$MODEL_RAW" >&2; exit 2; }
+    done
+fi
+if [ "$MODEL" != nemochonk ]; then
+    for v in CHUNK BALANCE; do
+        [ -z "${!v:-}" ] || { echo "entrypoint: $v only applies to MODEL=nemochonk, not MODEL=$MODEL_RAW" >&2; exit 2; }
+    done
+fi
+case $MODEL in
+    qwen4 | glimmer | glimmer35 | nemochonk) ;;
+    *) [ -z "${VISION:-}" ] || { echo "entrypoint: VISION only applies to MODEL=qwen4, glimmer, glimmer35 or nemochonk, not MODEL=$MODEL_RAW" >&2; exit 2; } ;;
+esac
 if [ "${1:-}" = download ]; then
     export PATH="/opt/recipe/.venv/bin:$PATH"
     case ${2:-$MODEL} in
@@ -48,7 +61,9 @@ if [ "${1:-}" = download ]; then
         inkling) exec env MODELS_DIR="$M" DRAFT_DIR="$M/draft" setup/download_models.sh inkling ;;
         glimmer|glimmer30|glimmer-main|glimmer35|glimmer35-main)
             exec env MODELS_DIR="$M" DRAFT_DIR="$M/draft" setup/download_models.sh "${2:-$MODEL}" ;;
-        *) echo "entrypoint: download qwen4, qwen4-main, qwen38 (or qwen), inkling, glimmer, glimmer-main, glimmer35 or glimmer35-main, not download $2" >&2; exit 2 ;;
+        nemochonk|nemochonk-main|nemochonk-draft|nemochonk-draft-bf16|nemochonk-all)
+            exec env MODELS_DIR="$M" DRAFT_DIR="$M/draft" setup/download_models.sh "${2:-$MODEL}" ;;
+        *) echo "entrypoint: download qwen4, qwen4-main, qwen38 (or qwen), inkling, glimmer, glimmer-main, glimmer35, glimmer35-main, nemochonk, nemochonk-draft or nemochonk-all, not download $2" >&2; exit 2 ;;
     esac
 fi
 # models_config FILE NAME: prints FILE, a profile's config, which loads the models from /models; with EXL3_MODELS
@@ -98,6 +113,23 @@ if [ "$MODEL" = glimmer ] || [ "$MODEL" = glimmer35 ]; then
     fi
     cfg=$(models_config /opt/recipe/container/config.glimmer.yml glimmer)
     exec env GLIMMER_CONFIG="$cfg" QUANT="$q" serve/run_tabby_glimmer.sh "$@"
+fi
+if [ "$MODEL" = nemochonk ]; then
+    missing=()
+    [ -f "$M/NemoChonk-Nano-95B-A7B-EXL3-SC2.60bpw/config.json" ] || missing+=("NemoChonk-Nano-95B-A7B-EXL3-SC2.60bpw")
+    case ${DRAFT:-} in
+        dflash2) [ -f "$M/draft/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw/config.json" ] ||
+            missing+=("draft/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw") ;;
+        dflash2-bf16) [ -f "$M/draft/NemoChonk-Nano-95B-A7B-DFlash2-bf16/config.json" ] ||
+            missing+=("draft/NemoChonk-Nano-95B-A7B-DFlash2-bf16") ;;
+    esac
+    if [ ${#missing[@]} -gt 0 ]; then
+        echo "entrypoint: missing in $M: ${missing[*]}" >&2
+        echo "  Mount a directory with the models at $M (container/README.md has the download commands)." >&2
+        exit 1
+    fi
+    cfg=$(models_config /opt/recipe/container/config.nemochonk.yml nemochonk)
+    exec env NEMOCHONK_CONFIG="$cfg" serve/run_tabby_nemochonk.sh "$@"
 fi
 if [ "$MODEL" = qwen4 ]; then
     # config.json for the weights, the n-gram embedding table, which is read from disk while serving, and the drafter

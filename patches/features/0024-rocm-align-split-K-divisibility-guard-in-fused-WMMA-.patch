@@ -1,0 +1,25 @@
+From 1399143237a48e9e41d3a20b381d54d9d9f298e3 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:33:48 +0530
+Subject: [PATCH 24/28] rocm: align split-K divisibility guard in fused WMMA
+ GEMV for exact row-tile invariance
+
+---
+ exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+index cd73566c..3cc82228 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+@@ -1890,7 +1890,9 @@ bool exl3_gemv_multirow_try_launch
+             const int n_tiles = size_n / 16;
+             const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
+             const size_t smem = (size_t) warps * (4 * 256 + size_m * 128) * sizeof(half);
+-            if (smem <= 48 * 1024)
++            // Require exact split-K boundary alignment with exl3_gemv_wmma_body so rows 2..4
++            // remain bit-identical to the same rows of larger (rows > 4) WMMA calls.
++            if (((size_k / 128) % warps) == 0 && smem <= 48 * 1024)
+             {
+                 dim3 grid(n_tiles, 1);
+                 dim3 block(warps * 32);

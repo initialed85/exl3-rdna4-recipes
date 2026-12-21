@@ -1,0 +1,494 @@
+From f3ae176682effcd3c66fc570987177d178e08c3a Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:44:11 +0530
+Subject: [PATCH 23/28] moe_cpu: fuse routed_latent_norm RMSNorm into CPU-split
+ collect kernel
+
+---
+ exllamav3/exllamav3_ext/bindings.cpp       |   1 +
+ exllamav3/exllamav3_ext/cpu/moe_handoff.cu |  36 ++++
+ exllamav3/exllamav3_ext/cpu/moe_handoff.h  |   7 +
+ exllamav3/exllamav3_ext/routing.cu         | 240 +++++++++++++++++++++
+ exllamav3/exllamav3_ext/routing.cuh        |  21 ++
+ exllamav3/model/moe_cpu_host.py            |  17 ++
+ exllamav3/modules/block_sparse_mlp.py      |  28 ++-
+ exllamav3/modules/block_sparse_mlp_cpu.py  |  18 +-
+ 8 files changed, 363 insertions(+), 5 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 096139bc..3deb9390 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -262,6 +262,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("exl3_moe_flag_wait", &exl3_moe_flag_wait, "exl3_moe_flag_wait");
+     m.def("exl3_moe_split_issue_fused", &exl3_moe_split_issue_fused, "exl3_moe_split_issue_fused");
+     m.def("exl3_moe_split_collect_fused", &exl3_moe_split_collect_fused, "exl3_moe_split_collect_fused");
++    m.def("exl3_moe_split_collect_norm_fused", &exl3_moe_split_collect_norm_fused, "exl3_moe_split_collect_norm_fused");
+     m.def("exl3_moe_split_discard", &exl3_moe_split_discard, "exl3_moe_split_discard");
+     m.def("exl3_moe_host_poison_unblock", &exl3_moe_host_poison_unblock, "exl3_moe_host_poison_unblock");
+     m.def("exl3_moe_set_wait_timeout_ns", &exl3_moe_set_wait_timeout_ns, "exl3_moe_set_wait_timeout_ns");
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_handoff.cu b/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
+index 7ffcd5d4..464d411c 100644
+--- a/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
++++ b/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
+@@ -547,6 +547,42 @@ void exl3_moe_split_collect_fused
+     flag_write_on(stream, consumed_flag, seq);
+ }
+ 
++void exl3_moe_split_collect_norm_fused
++(
++    at::Tensor final_out,
++    int64_t h_out_ptr,
++    const at::Tensor& dev_count,
++    int64_t slot,
++    int64_t ho,
++    const c10::optional<at::Tensor>& norm_w,
++    at::Tensor norm_out,
++    float eps,
++    float constant_bias,
++    float constant_scale,
++    uintptr_t done_flag,
++    int64_t seq,
++    uintptr_t consumed_flag,
++    uintptr_t abort_flag
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream(final_out.get_device()).stream();
++    reject_stream_capture(stream, "exl3_moe_split_collect_norm_fused");
++    const uint64_t timeout_ns = g_wait_timeout_ns.load(std::memory_order_relaxed);
++    if (flags_fold())
++    {
++        moe_split_collect_add_norm_flags(final_out, h_out_ptr, dev_count, slot, ho,
++                                         norm_w, norm_out, eps, constant_bias, constant_scale,
++                                         done_flag, seq, consumed_flag, abort_flag, timeout_ns);
++        return;
++    }
++    flag_wait_on(stream, done_flag, seq, abort_flag);
++    moe_split_collect_add_norm_flags(final_out, h_out_ptr, dev_count, slot, ho,
++                                     norm_w, norm_out, eps, constant_bias, constant_scale,
++                                     0, seq, 0, abort_flag, timeout_ns);
++    flag_write_on(stream, consumed_flag, seq);
++}
++
+ // ---- child worker loop --------------------------------------------------------------------
+ 
+ namespace {
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_handoff.h b/exllamav3/exllamav3_ext/cpu/moe_handoff.h
+index d937c729..45e0f612 100644
+--- a/exllamav3/exllamav3_ext/cpu/moe_handoff.h
++++ b/exllamav3/exllamav3_ext/cpu/moe_handoff.h
+@@ -128,6 +128,13 @@ void exl3_moe_split_collect_fused
+     at::Tensor final_out, int64_t h_out_ptr, const at::Tensor& dev_count, int64_t slot, int64_t ho,
+     uintptr_t done_flag, int64_t seq, uintptr_t consumed_flag, uintptr_t abort_flag
+ );
++void exl3_moe_split_collect_norm_fused
++(
++    at::Tensor final_out, int64_t h_out_ptr, const at::Tensor& dev_count, int64_t slot, int64_t ho,
++    const c10::optional<at::Tensor>& norm_w, at::Tensor norm_out,
++    float eps, float constant_bias, float constant_scale,
++    uintptr_t done_flag, int64_t seq, uintptr_t consumed_flag, uintptr_t abort_flag
++);
+ void exl3_moe_split_discard
+ (
+     uintptr_t done_flag, int64_t seq, uintptr_t consumed_flag, uintptr_t abort_flag
+diff --git a/exllamav3/exllamav3_ext/routing.cu b/exllamav3/exllamav3_ext/routing.cu
+index 38a8dd97..1005135c 100644
+--- a/exllamav3/exllamav3_ext/routing.cu
++++ b/exllamav3/exllamav3_ext/routing.cu
+@@ -2270,6 +2270,246 @@ void moe_split_collect_add_flags
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
++// Fused CPU-split collect + RMSNorm -> fp16 output in one 256-thread block:
++// waits on done_flag (if non-null), adds pinned CPU partial to final_out, computes RMSNorm,
++// writes half output to norm_out, and publishes consumed_flag (if non-null). For h_ <= 1024
++// (e.g. NemoChonk latent H = 768 -> 192 float4s <= 256 threads), the summed row stays
++// entirely in registers with zero fp32 writeback.
++template <bool W_BF16>
++__global__ __launch_bounds__(256)
++void moe_split_collect_add_norm_flags_kernel
++(
++    float* __restrict__ final_out,       // (rows, h_) fp32, contiguous, 16-byte aligned
++    const float* __restrict__ h_out,     // slot out, mapped host (rows, ho), 16-byte aligned
++    const int32_t* __restrict__ dev_count,
++    const void* __restrict__ norm_w,     // (h_) bf16 or fp16 or nullptr
++    half* __restrict__ norm_out,         // (rows, h_) fp16, contiguous, 8-byte aligned
++    const int rows,
++    const int h_,
++    const int ho,
++    const int slot_idx,
++    const float eps,
++    const float constant_bias,
++    const float constant_scale,
++    const uint64_t* done_flag,
++    const uint64_t seq,
++    uint64_t* consumed_flag,
++    uint32_t* abort_flag,
++    const uint64_t timeout_ns
++)
++{
++    __shared__ int s_ok;
++    __shared__ float s_warp[8];
++    const int t = threadIdx.x;
++    const int warp = t >> 5;
++    const int lane = t & 31;
++
++    if (t == 0)
++    {
++        int ok = 1;
++        if (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0) ok = 0;
++        if (ok && done_flag)
++            ok = moe_split_flag_wait(done_flag, seq, abort_flag, timeout_ns) ? 1 : 0;
++        s_ok = ok;
++    }
++    __syncthreads();
++    if (!s_ok) return;
++
++    const bool has_cpu = (dev_count[slot_idx] != 0);
++    const int h4 = h_ >> 2;
++    const int ho4 = ho >> 2;
++    float4* out4 = reinterpret_cast<float4*>(final_out);
++    uint2* norm4 = reinterpret_cast<uint2*>(norm_out);
++
++    auto apply_store = [&](int row, int c, const float4& d, float inv_rms)
++    {
++        float w0 = 1.0f, w1 = 1.0f, w2 = 1.0f, w3 = 1.0f;
++        if (norm_w)
++        {
++            if constexpr (W_BF16)
++            {
++                const bfloat16* wb = reinterpret_cast<const bfloat16*>(norm_w) + c * 4;
++                w0 = __bfloat162float(wb[0]) + constant_bias;
++                w1 = __bfloat162float(wb[1]) + constant_bias;
++                w2 = __bfloat162float(wb[2]) + constant_bias;
++                w3 = __bfloat162float(wb[3]) + constant_bias;
++            }
++            else
++            {
++                const half* wh = reinterpret_cast<const half*>(norm_w) + c * 4;
++                w0 = __half2float(wh[0]) + constant_bias;
++                w1 = __half2float(wh[1]) + constant_bias;
++                w2 = __half2float(wh[2]) + constant_bias;
++                w3 = __half2float(wh[3]) + constant_bias;
++            }
++        }
++        union { uint2 u2; half2 h2[2]; } res;
++        res.h2[0] = __floats2half2_rn(d.x * inv_rms * w0, d.y * inv_rms * w1);
++        res.h2[1] = __floats2half2_rn(d.z * inv_rms * w2, d.w * inv_rms * w3);
++        norm4[(size_t) row * h4 + c] = res.u2;
++    };
++
++    for (int row = 0; row < rows; ++row)
++    {
++        if (h4 <= 256)
++        {
++            float4 d = {0.0f, 0.0f, 0.0f, 0.0f};
++            float sq = 0.0f;
++            if (t < h4)
++            {
++                d = out4[(size_t) row * h4 + t];
++                if (has_cpu)
++                {
++                    const volatile float* vf = reinterpret_cast<const volatile float*>(h_out + ((size_t) row * ho4 + t) * 4);
++                    d.x += vf[0]; d.y += vf[1]; d.z += vf[2]; d.w += vf[3];
++                }
++                sq = fmaf(d.x, d.x, fmaf(d.y, d.y, fmaf(d.z, d.z, d.w * d.w)));
++            }
++            #pragma unroll
++            for (int off = 16; off > 0; off >>= 1)
++                sq += __shfl_xor_sync(0xffffffff, sq, off);
++            if (lane == 0) s_warp[warp] = sq;
++            __syncthreads();
++            if (warp == 0)
++            {
++                float s = lane < 8 ? s_warp[lane] : 0.0f;
++                s += __shfl_xor_sync(0xffffffff, s, 4);
++                s += __shfl_xor_sync(0xffffffff, s, 2);
++                s += __shfl_xor_sync(0xffffffff, s, 1);
++                if (lane == 0) s_warp[0] = rsqrtf(s / (float) h_ + eps) * constant_scale;
++            }
++            __syncthreads();
++            if (t < h4) apply_store(row, t, d, s_warp[0]);
++        }
++        else
++        {
++            float sq = 0.0f;
++            for (int c = t; c < h4; c += 256)
++            {
++                float4 d = out4[(size_t) row * h4 + c];
++                if (has_cpu)
++                {
++                    const volatile float* vf = reinterpret_cast<const volatile float*>(h_out + ((size_t) row * ho4 + c) * 4);
++                    d.x += vf[0]; d.y += vf[1]; d.z += vf[2]; d.w += vf[3];
++                    out4[(size_t) row * h4 + c] = d;
++                }
++                sq = fmaf(d.x, d.x, fmaf(d.y, d.y, fmaf(d.z, d.z, fmaf(d.w, d.w, sq))));
++            }
++            #pragma unroll
++            for (int off = 16; off > 0; off >>= 1)
++                sq += __shfl_xor_sync(0xffffffff, sq, off);
++            if (lane == 0) s_warp[warp] = sq;
++            __syncthreads();
++            if (warp == 0)
++            {
++                float s = lane < 8 ? s_warp[lane] : 0.0f;
++                s += __shfl_xor_sync(0xffffffff, s, 4);
++                s += __shfl_xor_sync(0xffffffff, s, 2);
++                s += __shfl_xor_sync(0xffffffff, s, 1);
++                if (lane == 0) s_warp[0] = rsqrtf(s / (float) h_ + eps) * constant_scale;
++            }
++            __syncthreads();
++            const float inv_rms = s_warp[0];
++            for (int c = t; c < h4; c += 256)
++            {
++                const float4 d = out4[(size_t) row * h4 + c];
++                apply_store(row, c, d, inv_rms);
++            }
++        }
++    }
++
++    if (consumed_flag)
++    {
++        __threadfence_system();
++        moe_split_flag_publish(consumed_flag, seq);
++    }
++}
++
++void moe_split_collect_add_norm_flags
++(
++    at::Tensor final_out,
++    int64_t h_out_ptr,
++    const at::Tensor& dev_count,
++    const int64_t slot_idx,
++    const int64_t ho,
++    const c10::optional<at::Tensor>& norm_w,
++    at::Tensor norm_out,
++    float eps,
++    float constant_bias,
++    float constant_scale,
++    uintptr_t done_flag,
++    int64_t seq,
++    uintptr_t consumed_flag,
++    uintptr_t abort_flag,
++    uint64_t timeout_ns
++)
++{
++    TORCH_CHECK(final_out.is_cuda() && dev_count.is_cuda() && norm_out.is_cuda() &&
++                final_out.device() == dev_count.device() && final_out.device() == norm_out.device(),
++                "moe_split_collect_add_norm_flags: tensors must be on the same GPU device");
++    const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    TORCH_CHECK_DTYPE(final_out, kFloat);
++    TORCH_CHECK_DTYPE(dev_count, kInt);
++    TORCH_CHECK_DTYPE(norm_out, kHalf);
++    TORCH_CHECK(final_out.is_contiguous() && dev_count.is_contiguous() && norm_out.is_contiguous(),
++                "moe_split_collect_add_norm_flags: tensors must be contiguous");
++    TORCH_CHECK(final_out.dim() == 2 && norm_out.sizes() == final_out.sizes(),
++                "moe_split_collect_add_norm_flags: shape mismatch");
++    TORCH_CHECK(slot_idx >= 0 && slot_idx < dev_count.numel(),
++                "moe_split_collect_add_norm_flags: slot_idx out of range");
++    const int rows = (int) final_out.size(0);
++    const int h_ = (int) final_out.size(1);
++    TORCH_CHECK(h_ > 0 && (h_ & 3) == 0 && (ho & 3) == 0 &&
++                (((reinterpret_cast<uintptr_t>(final_out.data_ptr()) | static_cast<uintptr_t>(h_out_ptr)) & 15u) == 0) &&
++                ((reinterpret_cast<uintptr_t>(norm_out.data_ptr()) & 7u) == 0),
++                "moe_split_collect_add_norm_flags: alignment/width requirement failed");
++    bool w_bf16 = false;
++    const void* w_ptr = nullptr;
++    if (norm_w.has_value())
++    {
++        const at::Tensor& w = norm_w.value();
++        TORCH_CHECK(w.is_cuda() && w.device() == final_out.device() && w.is_contiguous() && w.numel() == h_ &&
++                    (w.scalar_type() == at::kHalf || w.scalar_type() == at::kBFloat16),
++                    "moe_split_collect_add_norm_flags: bad norm_w");
++        w_bf16 = (w.scalar_type() == at::kBFloat16);
++        w_ptr = w.data_ptr();
++    }
++    if (w_bf16)
++    {
++        moe_split_collect_add_norm_flags_kernel<true><<<1, 256, 0, stream>>>
++        (
++            (float*) final_out.data_ptr(),
++            reinterpret_cast<const float*>(h_out_ptr),
++            (const int32_t*) dev_count.data_ptr(),
++            w_ptr,
++            (half*) norm_out.data_ptr(),
++            rows, h_, (int) ho, (int) slot_idx,
++            eps, constant_bias, constant_scale,
++            reinterpret_cast<const uint64_t*>(done_flag), (uint64_t) seq,
++            reinterpret_cast<uint64_t*>(consumed_flag), reinterpret_cast<uint32_t*>(abort_flag),
++            timeout_ns
++        );
++    }
++    else
++    {
++        moe_split_collect_add_norm_flags_kernel<false><<<1, 256, 0, stream>>>
++        (
++            (float*) final_out.data_ptr(),
++            reinterpret_cast<const float*>(h_out_ptr),
++            (const int32_t*) dev_count.data_ptr(),
++            w_ptr,
++            (half*) norm_out.data_ptr(),
++            rows, h_, (int) ho, (int) slot_idx,
++            eps, constant_bias, constant_scale,
++            reinterpret_cast<const uint64_t*>(done_flag), (uint64_t) seq,
++            reinterpret_cast<uint64_t*>(consumed_flag), reinterpret_cast<uint32_t*>(abort_flag),
++            timeout_ns
++        );
++    }
++    cuda_check(cudaPeekAtLastError());
++}
++
+ void moe_split_collect_add
+ (
+     at::Tensor final_out,
+diff --git a/exllamav3/exllamav3_ext/routing.cuh b/exllamav3/exllamav3_ext/routing.cuh
+index d830be0a..6d0f7405 100644
+--- a/exllamav3/exllamav3_ext/routing.cuh
++++ b/exllamav3/exllamav3_ext/routing.cuh
+@@ -130,6 +130,27 @@ void moe_split_collect_add_flags
+     uint64_t timeout_ns = 30000000000ull
+ );
+ 
++// Fused split collect + RMSNorm -> fp16 output (eliminates the separate routed_latent_norm launch
++// after CPU-split collect; keeps h_ <= 1024 in registers with zero fp32 writeback).
++void moe_split_collect_add_norm_flags
++(
++    at::Tensor final_out,
++    int64_t h_out_ptr,
++    const at::Tensor& dev_count,
++    const int64_t slot_idx,
++    const int64_t ho,
++    const c10::optional<at::Tensor>& norm_w,
++    at::Tensor norm_out,
++    float eps,
++    float constant_bias,
++    float constant_scale,
++    uintptr_t done_flag,
++    int64_t seq,
++    uintptr_t consumed_flag,
++    uintptr_t abort_flag,
++    uint64_t timeout_ns = 30000000000ull
++);
++
+ void routing_sel_norm
+ (
+     const at::Tensor& hidden,
+diff --git a/exllamav3/model/moe_cpu_host.py b/exllamav3/model/moe_cpu_host.py
+index 764696e8..156272f9 100644
+--- a/exllamav3/model/moe_cpu_host.py
++++ b/exllamav3/model/moe_cpu_host.py
+@@ -1796,6 +1796,23 @@ class MoeCpuHost:
+             self.poison(f"submit_collect_fused failed: {e}")
+             raise
+ 
++    def submit_collect_norm_fused(self, handle, final_2d, norm_w, norm_out_2d, eps, constant_bias, constant_scale):
++        """Fused split collect + RMSNorm -> fp16 norm_out_2d in one launch (eliminates separate
++        routed_latent_norm launch and fp32 writeback when h <= 1024)."""
++        assert not handle[7], "CPU MoE fused handle already finalized"
++        seq, slot_idx, rows, h_, ho, dev, counts, _ = handle
++        self.check_healthy()
++        handle[7] = True
++        slot = self.slots[slot_idx]
++        try:
++            ext.exl3_moe_split_collect_norm_fused(
++                final_2d, slot["out_dev"], counts, slot_idx, ho,
++                norm_w, norm_out_2d, float(eps), float(constant_bias), float(constant_scale),
++                slot["done"], seq, slot["consumed"], self.gpu_base_ptr + 128)
++        except Exception as e:
++            self.poison(f"submit_collect_norm_fused failed: {e}")
++            raise
++
+     def submit_discard_fused(self, handle):
+         """Terminal discard op for an uncollected fused handle (called on exception/unwind):
+         waits for worker done_flag then publishes consumed_flag without touching outputs. If the
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index 49fa7e95..bdff184a 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -2085,11 +2085,34 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             shared_hidden_states = self.shared_experts.forward(x, params)
+ 
+         # CPU tail partial folds in before the post norms (nonlinear: they must see the
+-        # complete routed sum). Only pass fhs_ext when present so 4-arg stubs keep working.
++        # complete routed sum). When a fused collect handle is immediately followed by
++        # routed_latent_norm (and no TP reduction), fuse the RMSNorm into the collect launch.
++        routed_latent_norm = getattr(self, "routed_latent_norm", None)
++        fuse_latent_norm = (
++            routed_latent_norm is not None and not self.tp_reduce and fhs_ext is None and
++            isinstance(cpu_pending, tuple) and cpu_pending[0] == "fused" and
++            isinstance(routed_latent_norm, RMSNorm) and not routed_latent_norm.span_heads and
++            routed_latent_norm.groups == 1 and not routed_latent_norm.skip_mm_embeddings and
++            routed_latent_norm.key not in params.get("export_state_norm_keys", ()) and
++            final_hidden_states is not None and final_hidden_states.is_cuda and
++            final_hidden_states.dtype == torch.float and final_hidden_states.is_contiguous() and
++            final_hidden_states.shape[-1] > 0 and (final_hidden_states.shape[-1] & 3) == 0 and
++            (final_hidden_states.data_ptr() & 15) == 0 and
++            (routed_latent_norm.weight is None or (
++                routed_latent_norm.weight.device == final_hidden_states.device and
++                routed_latent_norm.weight.is_contiguous() and
++                routed_latent_norm.weight.dtype in (torch.half, torch.bfloat16) and
++                routed_latent_norm.weight.numel() == final_hidden_states.shape[-1]
++            ))
++        )
+         if fhs_ext is not None:
+             final_hidden_states = self.cpu_split_combine(
+                 final_hidden_states, cpu_partial, cpu_pending, eshape, fhs_ext = fhs_ext
+             )
++        elif fuse_latent_norm:
++            final_hidden_states = self.cpu_split_combine(
++                final_hidden_states, cpu_partial, cpu_pending, eshape, latent_norm = routed_latent_norm
++            )
+         else:
+             final_hidden_states = self.cpu_split_combine(
+                 final_hidden_states, cpu_partial, cpu_pending, eshape
+@@ -2098,8 +2121,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+ 
+         # Latent MoE: optional RMSNorm on the routed latent sum before projecting back to residual width
+         latent_reduced = False
+-        routed_latent_norm = getattr(self, "routed_latent_norm", None)
+-        if routed_latent_norm is not None:
++        if routed_latent_norm is not None and not fuse_latent_norm:
+             if self.tp_reduce:
+                 self.tp_collect(
+                     params["backend"],
+diff --git a/exllamav3/modules/block_sparse_mlp_cpu.py b/exllamav3/modules/block_sparse_mlp_cpu.py
+index be56dc1d..d4e4adb0 100644
+--- a/exllamav3/modules/block_sparse_mlp_cpu.py
++++ b/exllamav3/modules/block_sparse_mlp_cpu.py
+@@ -952,11 +952,12 @@ class BlockSparseMLP_CPU:
+         else:
+             self.cpu_host.submit_discard(cpu_pending)
+ 
+-    def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape, fhs_ext = None):
++    def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape, fhs_ext = None, latent_norm = None):
+         """Fold the CPU tail partial into the routed sum (stream-ordered: the collect
+         enqueues a flag wait ahead of the readback, so the add consumes the worker's output
+         exactly when it is ready). Fused handles add in place straight from the pinned slot
+-        (or skip the readback entirely for a job with no CPU-resident picks)."""
++        (or skip the readback entirely for a job with no CPU-resident picks). When latent_norm
++        is provided and eligible, fuses routed_latent_norm -> fp16 into the collect launch."""
+         if cpu_pending is not None:
+             if isinstance(cpu_pending, tuple) and cpu_pending[0] == "streamed_prefill":
+                 if fhs_ext is not None and final_hidden_states is not None:
+@@ -965,6 +966,19 @@ class BlockSparseMLP_CPU:
+                 cpu_partial = self.cpu_host.finish_prefill(cpu_pending[1])
+             elif isinstance(cpu_pending, tuple) and cpu_pending[0] == "fused":
+                 f2 = final_hidden_states.view(-1, final_hidden_states.shape[-1])
++                if latent_norm is not None:
++                    norm_out = torch.empty(shape, dtype = torch.half, device = final_hidden_states.device)
++                    n2 = norm_out.view(-1, shape[-1])
++                    if _split_prof:
++                        _sprof_wrap("wait", self.cpu_layer_idx,
++                                    lambda: self.cpu_host.submit_collect_norm_fused(
++                                        cpu_pending[1], f2, latent_norm.weight, n2,
++                                        latent_norm.rms_norm_eps, latent_norm.constant_bias, latent_norm.constant_scale))
++                    else:
++                        self.cpu_host.submit_collect_norm_fused(
++                            cpu_pending[1], f2, latent_norm.weight, n2,
++                            latent_norm.rms_norm_eps, latent_norm.constant_bias, latent_norm.constant_scale)
++                    return norm_out
+                 if _split_prof:
+                     _sprof_wrap("wait", self.cpu_layer_idx,
+                                 lambda: self.cpu_host.submit_collect_fused(cpu_pending[1], f2))

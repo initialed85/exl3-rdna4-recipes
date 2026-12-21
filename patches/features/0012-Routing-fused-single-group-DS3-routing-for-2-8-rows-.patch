@@ -1,0 +1,223 @@
+From 118c7d3c889edaf5fa45a7470dd41c9a8ecfbf64 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:25:35 +0530
+Subject: [PATCH 12/28] Routing: fused single-group DS3 routing for 2-8 rows
+ (verify windows, small batches)
+
+routing_ds3_bsz1_fused now takes (R, k) inputs for R <= 8. The projection
+runs routing_gemv_rows_f32_kernel's per-row FMA chains (the single-row
+GEMV's for R = 1, the same bits per row), and the last block runs one
+selection warp per row. MTP verify windows and small decode batches route
+in one launch instead of two. Bit-identical to routing_gemv_f32 +
+routing_ds3_group for every row count 1..8 (320 random cases).
+
+NemoChonk SC2.60bpw MTP d2 + sparse_draft_head 65536, static placement:
+bs1 step 17.99 -> 17.89 ms (same tokens), bs2 step 28.32 -> 27.88 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ exllamav3/exllamav3_ext/routing.cu            | 97 +++++++++++--------
+ exllamav3/modules/block_sparse_mlp_routing.py | 13 ++-
+ 2 files changed, 71 insertions(+), 39 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/routing.cu b/exllamav3/exllamav3_ext/routing.cu
+index 12e331d4..ef73ccf1 100644
+--- a/exllamav3/exllamav3_ext/routing.cu
++++ b/exllamav3/exllamav3_ext/routing.cu
+@@ -980,16 +980,18 @@ void routing_gemv_f32_kernel
+ // finish (device-scope fence + arrival counter, reset by that block) runs the selection with the same
+ // activation, bias, warp top-K and normalization (with a single group the group stage keeps every
+ // expert). Bit-identical to the two launches it replaces
+-template <int ACT>
++// RT rows (1..RGEMV_ROWS_MAX): the projection runs routing_gemv_rows_f32_kernel's per-row FMA chains (the
++// single-row GEMV's for RT = 1, the same bits either way) and the last block runs one warp's selection per row
++template <int ACT, int RT>
+ __global__ __launch_bounds__(RGEMV_WARPS * 32)
+-void routing_ds3_bsz1_fused_kernel
++void routing_ds3_fused_kernel
+ (
+-    const half* __restrict__ x,         // (k)
++    const half* __restrict__ x,         // (RT, k)
+     const half* __restrict__ gate_t,    // (E, k)
+-    float* __restrict__ scores,         // (E)
++    float* __restrict__ scores,         // (RT, E)
+     const float* __restrict__ bias,     // (E) or null
+-    int64_t* __restrict__ topk_indices, // (K)
+-    half* __restrict__ topk_weights,    // (K)
++    int64_t* __restrict__ topk_indices, // (RT, K)
++    half* __restrict__ topk_weights,    // (RT, K)
+     const float scaling_factor,
+     const int k,
+     const int E,
+@@ -997,26 +999,39 @@ void routing_ds3_bsz1_fused_kernel
+     unsigned int* __restrict__ counter
+ )
+ {
++    static_assert(RT >= 1 && RT <= RGEMV_WARPS, "one selection warp per row");
+     int warp = threadIdx.x / 32;
+     int lane = threadIdx.x % 32;
+     int row = blockIdx.x * RGEMV_WARPS + warp;
+ 
+     if (row < E)
+     {
+-        const half2* x2 = (const half2*) x;
+         const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
+-        float sum = 0.0f;
+-        for (int j = lane; j < k / 2; j += 32)
++        const half2* x2 = (const half2*) x;
++        const int k2 = k / 2;
++        float sum[RT];
++        #pragma unroll
++        for (int i = 0; i < RT; ++i) sum[i] = 0.0f;
++        for (int j = lane; j < k2; j += 32)
+         {
+-            float2 xf = __half22float2(x2[j]);
+             float2 wf = __half22float2(w2[j]);
+-            sum = fmaf(xf.x, wf.x, sum);
+-            sum = fmaf(xf.y, wf.y, sum);
++            #pragma unroll
++            for (int i = 0; i < RT; ++i)
++            {
++                float2 xf = __half22float2(x2[i * k2 + j]);
++                sum[i] = fmaf(xf.x, wf.x, sum[i]);
++                sum[i] = fmaf(xf.y, wf.y, sum[i]);
++            }
++        }
++        #pragma unroll
++        for (int i = 0; i < RT; ++i)
++        {
++            float v = sum[i];
++            for (int offset = 16; offset > 0; offset >>= 1)
++                v += __shfl_down_sync(0xffffffffu, v, offset);
++            if (lane == 0)
++                scores[(size_t) i * E + row] = v;
+         }
+-        for (int offset = 16; offset > 0; offset >>= 1)
+-            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+-        if (lane == 0)
+-            scores[row] = sum;
+     }
+ 
+     __shared__ int s_last;
+@@ -1027,30 +1042,31 @@ void routing_ds3_bsz1_fused_kernel
+     if (!s_last) return;
+     __threadfence();
+ 
+-    __shared__ float sh_key[MAX_NUM_EXPERTS];
+-    __shared__ float sh_payload[MAX_NUM_EXPERTS];
++    __shared__ float sh_key[RT][MAX_NUM_EXPERTS];
++    __shared__ float sh_payload[RT][MAX_NUM_EXPERTS];
+     const volatile float* vs = scores;
+-    for (int t = threadIdx.x; t < E; t += blockDim.x)
+-    {
+-        float act = routing_act<ACT>(vs[t]);
+-        sh_key[t] = bias ? act + bias[t] : act;
+-        sh_payload[t] = act;
+-    }
++    for (int i = 0; i < RT; ++i)
++        for (int t = threadIdx.x; t < E; t += blockDim.x)
++        {
++            float act = routing_act<ACT>(vs[(size_t) i * E + t]);
++            sh_key[i][t] = bias ? act + bias[t] : act;
++            sh_payload[i][t] = act;
++        }
+     __syncthreads();
+ 
+-    if (warp == 0)
++    if (warp < RT)
+     {
+         float o;
+         int out_idx;
+-        warp_topk_shared(sh_key, sh_payload, E, K, o, out_idx);
++        warp_topk_shared(sh_key[warp], sh_payload[warp], E, K, o, out_idx);
+         float sum = warp_reduce_sum_first_k(o, K) + 1e-20f;
+         if (lane < K)
+         {
+-            topk_indices[lane] = (int64_t) out_idx;
+-            topk_weights[lane] = __float2half_rn(o * scaling_factor / sum);
++            topk_indices[(size_t) warp * K + lane] = (int64_t) out_idx;
++            topk_weights[(size_t) warp * K + lane] = __float2half_rn(o * scaling_factor / sum);
+         }
+-        if (lane == 0) atomicExch(counter, 0u);
+     }
++    if (threadIdx.x == 0) atomicExch(counter, 0u);
+ }
+ 
+ 
+@@ -1360,11 +1376,11 @@ void routing_gemv_f32
+ 
+ 
+ /*
+-Single-row DS3 routing with one expert group: router projection (routing_gemv_f32) and selection
++Small-batch DS3 routing with one expert group: router projection (routing_gemv_f32) and selection
+ (routing_ds3_group with n_group == topk_group == 1) in one launch, bit-identical to the pair.
+ 
+-hidden: (k) float16; gate_t: (E, k) float16; scores: (E) float32 (logit workspace, written);
+-bias: (E) float32 or None; topk_indices: (1, K) int64; topk_weights: (1, K) float16;
++hidden: (k) or (R, k) float16, R <= 8; gate_t: (E, k) float16; scores: (R, E) float32 (logit workspace,
++written); bias: (E) float32 or None; topk_indices: (R, K) int64; topk_weights: (R, K) float16;
+ counter: (1) int32 zero-initialized arrival counter (left at zero after every call)
+ */
+ 
+@@ -1393,9 +1409,12 @@ void routing_ds3_bsz1_fused
+     TORCH_CHECK(gate_t.dim() == 2, "routing_ds3_bsz1_fused: gate_t must be (E, k)");
+     int E = (int) gate_t.size(0);
+     int k = (int) gate_t.size(1);
+-    int K = (int) topk_indices.numel();
+-    TORCH_CHECK(hidden.numel() == k && scores.numel() == E, "routing_ds3_bsz1_fused: shape mismatch");
+-    TORCH_CHECK(topk_weights.numel() == K && K > 0 && K <= MAX_K && K <= E, "routing_ds3_bsz1_fused: bad K");
++    int R = k ? (int) (hidden.numel() / k) : 0;
++    TORCH_CHECK(R >= 1 && R <= RGEMV_ROWS_MAX && hidden.numel() == (int64_t) R * k && scores.numel() == (int64_t) R * E,
++                "routing_ds3_bsz1_fused: shape mismatch (1..8 rows)");
++    int K = (int) (topk_indices.numel() / R);
++    TORCH_CHECK(topk_indices.numel() == (int64_t) R * K && topk_weights.numel() == (int64_t) R * K &&
++                K > 0 && K <= MAX_K && K <= E, "routing_ds3_bsz1_fused: bad K");
+     TORCH_CHECK(E <= MAX_NUM_EXPERTS, "routing_ds3_bsz1_fused: too many experts");
+     TORCH_CHECK(!bias.has_value() || bias.value().numel() == E, "routing_ds3_bsz1_fused: bias size");
+     TORCH_CHECK(hidden.is_contiguous() && gate_t.is_contiguous() && scores.is_contiguous() &&
+@@ -1403,9 +1422,11 @@ void routing_ds3_bsz1_fused
+                 "routing_ds3_bsz1_fused: tensors must be contiguous");
+     TORCH_CHECK(!(k & 1) && !(((uintptr_t) hidden.data_ptr() | (uintptr_t) gate_t.data_ptr()) & 3),
+                 "routing_ds3_bsz1_fused: k must be even and inputs 4-byte aligned");
+-    auto kernel = act_fn == ROUTING_ACT_SQRTSP ?
+-        routing_ds3_bsz1_fused_kernel<ROUTING_ACT_SQRTSP> :
+-        routing_ds3_bsz1_fused_kernel<ROUTING_ACT_SIGMOID>;
++    decltype(&routing_ds3_fused_kernel<ROUTING_ACT_SIGMOID, 1>) kernel = nullptr;
++    #define __(_R) case _R: kernel = act_fn == ROUTING_ACT_SQRTSP ? routing_ds3_fused_kernel<ROUTING_ACT_SQRTSP, _R> \
++                                                            : routing_ds3_fused_kernel<ROUTING_ACT_SIGMOID, _R>; break;
++    switch (R) { __(1) __(2) __(3) __(4) __(5) __(6) __(7) __(8) }
++    #undef __
+     kernel<<<CEIL_DIVIDE(E, RGEMV_WARPS), RGEMV_WARPS * 32, 0, stream>>>
+     (
+         (const half*) hidden.data_ptr(),
+diff --git a/exllamav3/modules/block_sparse_mlp_routing.py b/exllamav3/modules/block_sparse_mlp_routing.py
+index 360e03e2..4a53b32f 100644
+--- a/exllamav3/modules/block_sparse_mlp_routing.py
++++ b/exllamav3/modules/block_sparse_mlp_routing.py
+@@ -25,6 +25,7 @@ _ROUTING_F32_FAST_MIN_R = 64
+ # Single-group DS3 routers (n_group == topk_group == 1, NemoChonk) route a single row in one launch
+ # (ext.routing_ds3_bsz1_fused: projection + selection, bit-identical to the pair); 0 keeps two launches
+ _ds3_bsz1_fused = os.environ.get("EXL3_ROUTING_FUSED", "1") != "0" and hasattr(ext, "routing_ds3_bsz1_fused")
++_DS3_FUSED_MAX_ROWS = 8   # rows one fused launch routes (one selection warp per row)
+ # Grouped DS3 routers project decode/MTP-class row counts (<= _ROUTING_F32_FAST_MIN_R) with the fixed-order fp32
+ # kernel (the same bits per row as the single-row GEMV) instead of an fp32 matmul; 0 keeps the matmul
+ _ds3_rows_fixed = os.environ.get("EXL3_ROUTING_DS3_ROWS", "1") != "0"
+@@ -253,7 +254,17 @@ def routing_ds3(bsz, cfg, y, params):
+         _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+         logits = g_tensor_cache.get_bucketed(y.device, bsz * E, torch.float, "moe_route_logits_f32").view(bsz, E)
+         y2 = y.view(-1, y.shape[-1])
+-        ext.routing_gemv_f32(y2 if y2.is_contiguous() else y2.contiguous(), cfg.gate_tensor_t, logits)
++        y2 = y2 if y2.is_contiguous() else y2.contiguous()
++        if _ds3_bsz1_fused and bsz <= _DS3_FUSED_MAX_ROWS and cfg.n_group == 1 and cfg.topk_group == 1:
++            # Verify windows / small batches: projection + selection in one launch (see the bsz-1 path)
++            if cfg.route_counter is None:
++                cfg.route_counter = torch.zeros((1,), dtype = torch.int32, device = y.device)
++            ext.routing_ds3_bsz1_fused(
++                y2, cfg.gate_tensor_t, logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
++                cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.route_counter,
++            )
++            return selected_experts, routing_weights
++        ext.routing_gemv_f32(y2, cfg.gate_tensor_t, logits)
+     else:
+         if cfg.gate_tensor_f32 is None:
+             cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()

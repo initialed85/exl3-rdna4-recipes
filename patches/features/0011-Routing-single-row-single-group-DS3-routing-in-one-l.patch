@@ -1,0 +1,264 @@
+From 997f1b308ad5d0cc347e6808aaff0545bdb05c4f Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:17:39 +0530
+Subject: [PATCH 11/28] Routing: single-row single-group DS3 routing in one
+ launch
+
+Single-row DS3 routing ran two launches per MoE layer per decode step:
+routing_gemv_f32 (fp32 logits) and routing_ds3_group_topk_kernel
+(activation + bias, group stage, warp top-K, normalization). For one expert
+group (n_group == topk_group == 1, NemoChonk) ext.routing_ds3_bsz1_fused
+does both. Every block projects its experts with the GEMV's fixed-order FMA
+chain, and the last block to arrive (device-scope fence + arrival counter,
+which it resets) runs the selection with the same device functions.
+Bit-identical to the two launches: 300 random rows in isolation, and
+4480 / 4480 calls of a real NemoChonk decode compared both ways.
+EXL3_ROUTING_FUSED=0 keeps two launches.
+
+NemoChonk SC2.60bpw NO_DRAFT, static placement: 86.4 -> 88.0 tok/s
+(with the multi-row change).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ exllamav3/exllamav3_ext/bindings.cpp          |   1 +
+ exllamav3/exllamav3_ext/routing.cu            | 143 ++++++++++++++++++
+ exllamav3/exllamav3_ext/routing.cuh           |  13 ++
+ exllamav3/modules/block_sparse_mlp_routing.py |  16 +-
+ 4 files changed, 172 insertions(+), 1 deletion(-)
+
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index a544e31d..650f25b7 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -131,6 +131,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("routing_ds3_nogroup", &routing_ds3_nogroup, "routing_ds3_nogroup");
+     m.def("routing_ds3_group", &routing_ds3_group, "routing_ds3_group");
+     m.def("routing_gemv_f32", &routing_gemv_f32, "routing_gemv_f32");
++    m.def("routing_ds3_bsz1_fused", &routing_ds3_bsz1_fused, "routing_ds3_bsz1_fused");
+     m.def("routing_ds3_nogroup_logits", &routing_ds3_nogroup_logits, "routing_ds3_nogroup_logits");
+     m.def("routing_sel_norm", &routing_sel_norm, "routing_sel_norm");
+     m.def("moe_split_map", &moe_split_map, "moe_split_map");
+diff --git a/exllamav3/exllamav3_ext/routing.cu b/exllamav3/exllamav3_ext/routing.cu
+index 2bb5746a..12e331d4 100644
+--- a/exllamav3/exllamav3_ext/routing.cu
++++ b/exllamav3/exllamav3_ext/routing.cu
+@@ -974,6 +974,86 @@ void routing_gemv_f32_kernel
+ }
+ 
+ 
++// Single-row DS3 routing with one expert group (n_group == topk_group == 1, NemoChonk): the fp32 router
++// GEMV of routing_gemv_f32_kernel and the selection of routing_ds3_group_topk_kernel in one launch. Every
++// block projects its experts with the same fixed-order FMA chain and shuffle tree; the last block to
++// finish (device-scope fence + arrival counter, reset by that block) runs the selection with the same
++// activation, bias, warp top-K and normalization (with a single group the group stage keeps every
++// expert). Bit-identical to the two launches it replaces
++template <int ACT>
++__global__ __launch_bounds__(RGEMV_WARPS * 32)
++void routing_ds3_bsz1_fused_kernel
++(
++    const half* __restrict__ x,         // (k)
++    const half* __restrict__ gate_t,    // (E, k)
++    float* __restrict__ scores,         // (E)
++    const float* __restrict__ bias,     // (E) or null
++    int64_t* __restrict__ topk_indices, // (K)
++    half* __restrict__ topk_weights,    // (K)
++    const float scaling_factor,
++    const int k,
++    const int E,
++    const int K,
++    unsigned int* __restrict__ counter
++)
++{
++    int warp = threadIdx.x / 32;
++    int lane = threadIdx.x % 32;
++    int row = blockIdx.x * RGEMV_WARPS + warp;
++
++    if (row < E)
++    {
++        const half2* x2 = (const half2*) x;
++        const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
++        float sum = 0.0f;
++        for (int j = lane; j < k / 2; j += 32)
++        {
++            float2 xf = __half22float2(x2[j]);
++            float2 wf = __half22float2(w2[j]);
++            sum = fmaf(xf.x, wf.x, sum);
++            sum = fmaf(xf.y, wf.y, sum);
++        }
++        for (int offset = 16; offset > 0; offset >>= 1)
++            sum += __shfl_down_sync(0xffffffffu, sum, offset);
++        if (lane == 0)
++            scores[row] = sum;
++    }
++
++    __shared__ int s_last;
++    __threadfence();
++    __syncthreads();
++    if (threadIdx.x == 0) s_last = atomicAdd(counter, 1u) == gridDim.x - 1;
++    __syncthreads();
++    if (!s_last) return;
++    __threadfence();
++
++    __shared__ float sh_key[MAX_NUM_EXPERTS];
++    __shared__ float sh_payload[MAX_NUM_EXPERTS];
++    const volatile float* vs = scores;
++    for (int t = threadIdx.x; t < E; t += blockDim.x)
++    {
++        float act = routing_act<ACT>(vs[t]);
++        sh_key[t] = bias ? act + bias[t] : act;
++        sh_payload[t] = act;
++    }
++    __syncthreads();
++
++    if (warp == 0)
++    {
++        float o;
++        int out_idx;
++        warp_topk_shared(sh_key, sh_payload, E, K, o, out_idx);
++        float sum = warp_reduce_sum_first_k(o, K) + 1e-20f;
++        if (lane < K)
++        {
++            topk_indices[lane] = (int64_t) out_idx;
++            topk_weights[lane] = __float2half_rn(o * scaling_factor / sum);
++        }
++        if (lane == 0) atomicExch(counter, 0u);
++    }
++}
++
++
+ // Multi-row fp32 router projection: scores (R, E) = x (R, k) @ gate_t (E, k)^T. Every (row, expert)
+ // sum accumulates in the order of routing_gemv_f32_kernel (per-lane strided FMA chain, then the
+ // shuffle tree), so a row projects to the same bits whatever row count it arrives in, on every
+@@ -1279,6 +1359,69 @@ void routing_gemv_f32
+ }
+ 
+ 
++/*
++Single-row DS3 routing with one expert group: router projection (routing_gemv_f32) and selection
++(routing_ds3_group with n_group == topk_group == 1) in one launch, bit-identical to the pair.
++
++hidden: (k) float16; gate_t: (E, k) float16; scores: (E) float32 (logit workspace, written);
++bias: (E) float32 or None; topk_indices: (1, K) int64; topk_weights: (1, K) float16;
++counter: (1) int32 zero-initialized arrival counter (left at zero after every call)
++*/
++
++void routing_ds3_bsz1_fused
++(
++    const at::Tensor& hidden,
++    const at::Tensor& gate_t,
++    at::Tensor scores,
++    const c10::optional<at::Tensor>& bias,
++    at::Tensor topk_indices,
++    at::Tensor topk_weights,
++    const float scaling_factor,
++    const int act_fn,
++    at::Tensor counter
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    TORCH_CHECK_DTYPE(hidden, kHalf);
++    TORCH_CHECK_DTYPE(gate_t, kHalf);
++    TORCH_CHECK_DTYPE(scores, kFloat);
++    TORCH_CHECK_DTYPE_OPT(bias, kFloat);
++    TORCH_CHECK_DTYPE(topk_indices, kLong);
++    TORCH_CHECK_DTYPE(topk_weights, kHalf);
++    TORCH_CHECK_DTYPE(counter, kInt);
++    TORCH_CHECK(gate_t.dim() == 2, "routing_ds3_bsz1_fused: gate_t must be (E, k)");
++    int E = (int) gate_t.size(0);
++    int k = (int) gate_t.size(1);
++    int K = (int) topk_indices.numel();
++    TORCH_CHECK(hidden.numel() == k && scores.numel() == E, "routing_ds3_bsz1_fused: shape mismatch");
++    TORCH_CHECK(topk_weights.numel() == K && K > 0 && K <= MAX_K && K <= E, "routing_ds3_bsz1_fused: bad K");
++    TORCH_CHECK(E <= MAX_NUM_EXPERTS, "routing_ds3_bsz1_fused: too many experts");
++    TORCH_CHECK(!bias.has_value() || bias.value().numel() == E, "routing_ds3_bsz1_fused: bias size");
++    TORCH_CHECK(hidden.is_contiguous() && gate_t.is_contiguous() && scores.is_contiguous() &&
++                topk_indices.is_contiguous() && topk_weights.is_contiguous(),
++                "routing_ds3_bsz1_fused: tensors must be contiguous");
++    TORCH_CHECK(!(k & 1) && !(((uintptr_t) hidden.data_ptr() | (uintptr_t) gate_t.data_ptr()) & 3),
++                "routing_ds3_bsz1_fused: k must be even and inputs 4-byte aligned");
++    auto kernel = act_fn == ROUTING_ACT_SQRTSP ?
++        routing_ds3_bsz1_fused_kernel<ROUTING_ACT_SQRTSP> :
++        routing_ds3_bsz1_fused_kernel<ROUTING_ACT_SIGMOID>;
++    kernel<<<CEIL_DIVIDE(E, RGEMV_WARPS), RGEMV_WARPS * 32, 0, stream>>>
++    (
++        (const half*) hidden.data_ptr(),
++        (const half*) gate_t.data_ptr(),
++        (float*) scores.data_ptr(),
++        (const float*) OPTPTR(bias),
++        (int64_t*) topk_indices.data_ptr(),
++        (half*) topk_weights.data_ptr(),
++        scaling_factor,
++        k, E, K,
++        (unsigned int*) counter.data_ptr()
++    );
++    cuda_check(cudaPeekAtLastError());
++}
++
++
+ /*
+ DS3 routing for n_group == 1, topk_group
+ 
+diff --git a/exllamav3/exllamav3_ext/routing.cuh b/exllamav3/exllamav3_ext/routing.cuh
+index 815c6759..0a886da5 100644
+--- a/exllamav3/exllamav3_ext/routing.cuh
++++ b/exllamav3/exllamav3_ext/routing.cuh
+@@ -166,3 +166,16 @@ void routing_std_logits
+     const bool use_topk,
+     const c10::optional<at::Tensor>& bias = c10::nullopt
+ );
++
++void routing_ds3_bsz1_fused
++(
++    const at::Tensor& hidden,
++    const at::Tensor& gate_t,
++    at::Tensor scores,
++    const c10::optional<at::Tensor>& bias,
++    at::Tensor topk_indices,
++    at::Tensor topk_weights,
++    const float scaling_factor,
++    const int act_fn,
++    at::Tensor counter
++);
+diff --git a/exllamav3/modules/block_sparse_mlp_routing.py b/exllamav3/modules/block_sparse_mlp_routing.py
+index c4bba3ff..360e03e2 100644
+--- a/exllamav3/modules/block_sparse_mlp_routing.py
++++ b/exllamav3/modules/block_sparse_mlp_routing.py
+@@ -22,6 +22,9 @@ ROUTING_CACHE_ROWS = 128
+ _routing_f32_fast_enable = os.environ.get("EXL3_ROUTING_FAST", "1") != "0"
+ _ROUTING_F32_FAST_MIN_R = 64
+ 
++# Single-group DS3 routers (n_group == topk_group == 1, NemoChonk) route a single row in one launch
++# (ext.routing_ds3_bsz1_fused: projection + selection, bit-identical to the pair); 0 keeps two launches
++_ds3_bsz1_fused = os.environ.get("EXL3_ROUTING_FUSED", "1") != "0" and hasattr(ext, "routing_ds3_bsz1_fused")
+ # Grouped DS3 routers project decode/MTP-class row counts (<= _ROUTING_F32_FAST_MIN_R) with the fixed-order fp32
+ # kernel (the same bits per row as the single-row GEMV) instead of an fp32 matmul; 0 keeps the matmul
+ _ds3_rows_fixed = os.environ.get("EXL3_ROUTING_DS3_ROWS", "1") != "0"
+@@ -97,6 +100,7 @@ class RoutingCFG:
+     gate_tensor_f32: torch.Tensor | None = None       # grouped DS3 router: fp32 gate for multi-row logits, lazy
+     e_score_bias_f32: torch.Tensor | None = None      # grouped DS3 router: fp32 selection bias, lazy
+     router_logits_f32_bsz1: torch.Tensor | None = None   # grouped DS3 router: single-row fp32 logits, lazy
++    route_counter: torch.Tensor | None = None   # single-group DS3 router: fused bsz-1 launch arrival counter, lazy
+     logits_dtype: torch.dtype = torch.half   # std routers: float = fp32 projection, top-k on unrounded logits
+ 
+ 
+@@ -230,8 +234,18 @@ def routing_ds3(bsz, cfg, y, params):
+         if cfg.router_logits_f32_bsz1 is None:
+             cfg.router_logits_f32_bsz1 = torch.empty((1, E), dtype = torch.float, device = y.device)
+         logits = cfg.router_logits_f32_bsz1
+-        ext.routing_gemv_f32(y.view(-1), cfg.gate_tensor_t, logits.view(-1))
+         selected_experts, routing_weights = cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
++        if _ds3_bsz1_fused and cfg.n_group == 1 and cfg.topk_group == 1 and y.dtype == torch.half:
++            if cfg.route_counter is None:
++                cfg.route_counter = torch.zeros((1,), dtype = torch.int32, device = y.device)
++            y1 = y.view(-1)
++            ext.routing_ds3_bsz1_fused(
++                y1 if y1.is_contiguous() else y1.contiguous(), cfg.gate_tensor_t, logits.view(-1),
++                cfg.e_score_bias_f32, selected_experts, routing_weights,
++                cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.route_counter,
++            )
++            return selected_experts, routing_weights
++        ext.routing_gemv_f32(y.view(-1), cfg.gate_tensor_t, logits.view(-1))
+     elif _ds3_rows_fixed and bsz <= _ROUTING_F32_FAST_MIN_R and y.dtype == torch.half and cfg.gate_tensor.dtype == torch.half:
+         # Decode/MTP-class row counts (verify windows, small batches): the fixed-order fp32 projection,
+         # the same bits per row as the single-row GEMV and no fp32 cast + BLAS call on the critical path

@@ -1,0 +1,366 @@
+From ba2aaf4c87a3aeaad9b9ce20c50929f51dd6b7d1 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:14:55 +0530
+Subject: [PATCH 28/28] Phase 5.3: harden _drain_gpu_streams() failure
+ handling, defer atexit unregister, and make wraparound test CUDA-portable
+
+- MoeCpuHost._drain_gpu_streams() (moe_cpu_host.py): discover all devices across range(device_count()) plus int/torch.device keys in stream maps and return drained: bool (False if any synchronize raises)
+- MoeCpuHost.shutdown() (moe_cpu_host.py): when not drained, poison host, keep watchdog alive and preserve seq/wseq, and skip cuda_host_unregister / shm.close / shm.unlink / arena unmap; only call cleanupper.unregister_atexit(self.shutdown) once shm release succeeds (drained and not wd_alive)
+- Regression tests (test_moe_split_safety.py): make 32-bit wraparound assertions portable across ROCm (64-bit flags) and CUDA (32-bit masked flags), verify atexit hook stays registered while wd_alive, and add test_shutdown_failed_drain_keeps_watchdog_and_shm_and_atexit
+---
+ exllamav3/model/moe_cpu_host.py        | 135 +++++++++++++++----------
+ tests/moe_cpu/test_moe_split_safety.py |  87 ++++++++++++++--
+ 2 files changed, 159 insertions(+), 63 deletions(-)
+
+diff --git a/exllamav3/model/moe_cpu_host.py b/exllamav3/model/moe_cpu_host.py
+index dedaba03..3583cb93 100644
+--- a/exllamav3/model/moe_cpu_host.py
++++ b/exllamav3/model/moe_cpu_host.py
+@@ -2893,21 +2893,29 @@ class MoeCpuHost:
+         if self.live_layers == 0:
+             self.shutdown()
+ 
+-    def _drain_gpu_streams(self):
+-        """Drain all GPU streams across active CUDA devices before stopping the watchdog
+-        or unregistering host-mapped shared memory."""
++    def _drain_gpu_streams(self) -> bool:
++        """Drain all GPU streams across CUDA devices before stopping the watchdog
++        or unregistering host-mapped shared memory. Returns True iff every discovered
++        device synchronized cleanly."""
+         if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+-            return
++            return True
+         devs = set()
++        try:
++            for idx in range(torch.cuda.device_count()):
++                devs.add(idx)
++        except Exception:
++            return False
+         try:
+             devs.add(torch.cuda.current_device())
+         except Exception:
+-            pass
++            return False
+         for mapping in (getattr(self, "sstate", None), getattr(self, "_dev_bufs", None),
+                         getattr(self, "_copy_ones", None), getattr(self, "_promo", None)):
+             if isinstance(mapping, dict):
+                 for dev in mapping.keys():
+-                    if getattr(dev, "type", None) == "cuda" and dev.index is not None:
++                    if isinstance(dev, int) and not isinstance(dev, bool):
++                        devs.add(dev)
++                    elif getattr(dev, "type", None) == "cuda" and dev.index is not None:
+                         devs.add(dev.index)
+         aux = getattr(self, "aux", None)
+         if isinstance(aux, dict):
+@@ -2918,11 +2926,13 @@ class MoeCpuHost:
+                     t = v[0] if isinstance(v, (list, tuple)) and v else v
+                     if isinstance(t, torch.Tensor) and t.is_cuda:
+                         devs.add(t.device.index)
++        drained = True
+         for dev_idx in sorted(devs):
+             try:
+                 torch.cuda.synchronize(dev_idx)
+             except Exception:
+-                pass
++                drained = False
++        return drained
+ 
+     def shutdown(self):
+         import threading
+@@ -2930,31 +2940,42 @@ class MoeCpuHost:
+         #    non-monotonic memop write that lowers a flag mid-drain is re-raised above
+         #    following memop waits. If abort is already latched or the worker died,
+         #    poison immediately before draining.
++        drained = True
+         if self.started and self.shm is not None:
+             proc_dead = self.proc is not None and not self.proc.is_alive()
+             aborted = self.v_abort is not None and int(self.v_abort[0]) != 0
+             if getattr(self, "_poisoned", False) or aborted or proc_dead:
+                 self.poison(getattr(self, "_poison_reason", None) or "shutdown after abort")
+-            self._drain_gpu_streams()
++            drained = bool(self._drain_gpu_streams())
++            if not drained:
++                # GPU completion could not be confirmed: keep host poisoned and keep
++                # watchdog alive so queued memop waits cannot strand, and do not
++                # unregister/close GPU-visible host-mapped shared memory.
++                self.poison(getattr(self, "_poison_reason", None) or "GPU stream drain failed during shutdown")
+ 
+         # 2. Stop and join the watchdog ONLY after GPU streams have drained, and guard
+-        #    host-mapped shm teardown on `not wd_thread.is_alive()` so we never unregister
+-        #    or close shm underneath a still-running watchdog thread.
+-        self.started = False
+-        wd_stop = getattr(self, "_wd_stop", None)
+-        wd_thread = getattr(self, "_wd_thread", None)
++        #    host-mapped shm teardown on `drained and not wd_thread.is_alive()` so we never
++        #    unregister or close shm underneath GPU accesses or a still-running watchdog.
+         wd_alive = False
+-        if wd_stop is not None:
+-            wd_stop.set()
+-        if wd_thread is not None:
+-            if wd_thread is threading.current_thread():
+-                wd_alive = True
+-            else:
+-                wd_thread.join(timeout = 5.0)
+-                wd_alive = wd_thread.is_alive()
+-        if not wd_alive:
+-            self._wd_stop = None
+-            self._wd_thread = None
++        if drained:
++            self.started = False
++            wd_stop = getattr(self, "_wd_stop", None)
++            wd_thread = getattr(self, "_wd_thread", None)
++            if wd_stop is not None:
++                wd_stop.set()
++            if wd_thread is not None:
++                if wd_thread is threading.current_thread():
++                    wd_alive = True
++                else:
++                    wd_thread.join(timeout = 5.0)
++                    wd_alive = wd_thread.is_alive()
++            if not wd_alive:
++                self._wd_stop = None
++                self._wd_thread = None
++        else:
++            wd_thread = getattr(self, "_wd_thread", None)
++            wd_alive = bool(wd_thread is not None and wd_thread.is_alive())
++        can_release_shm = drained and not wd_alive
+ 
+         if self.proc is not None:
+             try:
+@@ -2979,24 +3000,25 @@ class MoeCpuHost:
+             self.proc = None
+         self._tier_synced = False
+         # Full reset: a later re-registration must not resolve stale indices against a child
+-        # that no longer exists
++        # that no longer exists. Preserve seq/wseq when shm release is deferred so the live
++        # watchdog continues publishing valid monotonic poison offsets.
+         self.specs = []
+         self.by_key = {}
+         self.aux = {}
+         self.acked = 0
+         self.live_layers = 0
+-        self.seq = self.wseq = 0
+-        self.next_slot = self.next_wslot = 0
+-        self.slot_last_seq = [0] * MOE_MAX_SLOTS
+-        self.wslot_prev_seq = [0] * MOE_MAX_WSLOTS
+-        cleanupper.unregister_atexit(self.shutdown)
++        if can_release_shm:
++            self.seq = self.wseq = 0
++            self.next_slot = self.next_wslot = 0
++            self.slot_last_seq = [0] * MOE_MAX_SLOTS
++            self.wslot_prev_seq = [0] * MOE_MAX_WSLOTS
+         if getattr(self, "conn", None) is not None:
+             try:
+                 self.conn.close()
+             except Exception:
+                 pass
+             self.conn = None
+-        if self.shm is not None and not wd_alive:
++        if self.shm is not None and can_release_shm:
+             try:
+                 cuda_host_unregister(self.base_ptr)
+             except Exception:
+@@ -3013,41 +3035,42 @@ class MoeCpuHost:
+             self._flags_u32 = None
+             import gc
+             gc.collect()
+-        # Pinned arena mappings: unpin, drop the views, unmap. The pages themselves die with
+-        # the worker (memfd, no name to unlink; a Windows section goes with its last handle)
+-        for view in getattr(self, "arena_views", ()):
+-            if view is None:
+-                continue
+-            try:
+-                cuda_host_unregister(view.data_ptr())
+-            except Exception:
+-                pass
+-        self.arena_views = []
+-        self.layer_blocks = []
+-        self.layer_auxloc = []
+-        self._promo = {}
+-        maps, self.arena_maps = getattr(self, "arena_maps", []), []
+-        if getattr(self, "_arena_pending", None) is not None:
+-            maps.append(self._arena_pending[3])
+-            self._arena_pending = None
+-        if maps:
+-            import gc
+-            gc.collect()
+-            for m in maps:
+-                if m is None:
++        # Pinned arena mappings: unpin, drop the views, unmap only once GPU streams drained.
++        if drained:
++            for view in getattr(self, "arena_views", ()):
++                if view is None:
+                     continue
+                 try:
+-                    m.close()
++                    cuda_host_unregister(view.data_ptr())
+                 except Exception:
+                     pass
+-        if self.shm is not None and not wd_alive:
++            self.arena_views = []
++            self.layer_blocks = []
++            self.layer_auxloc = []
++            self._promo = {}
++            maps, self.arena_maps = getattr(self, "arena_maps", []), []
++            if getattr(self, "_arena_pending", None) is not None:
++                maps.append(self._arena_pending[3])
++                self._arena_pending = None
++            if maps:
++                import gc
++                gc.collect()
++                for m in maps:
++                    if m is None:
++                        continue
++                    try:
++                        m.close()
++                    except Exception:
++                        pass
++        if self.shm is not None and can_release_shm:
+             try:
+                 self.shm.close()
+                 self.shm.unlink()
+             except Exception:
+                 pass
+             self.shm = None
+-        if not wd_alive:
++        if can_release_shm:
++            cleanupper.unregister_atexit(self.shutdown)
+             self._poisoned = False
+             self._poison_reason = None
+         self.by_key = {}
+diff --git a/tests/moe_cpu/test_moe_split_safety.py b/tests/moe_cpu/test_moe_split_safety.py
+index 05f19fc6..c9b21208 100644
+--- a/tests/moe_cpu/test_moe_split_safety.py
++++ b/tests/moe_cpu/test_moe_split_safety.py
+@@ -755,9 +755,11 @@ def test_watchdog_detects_latched_abort_and_unblocks_memop_wait(device, ring, mo
+             assert wd_ref.is_alive() and not host._wd_stop.is_set(), \
+                 "watchdog was stopped before GPU stream drainage"
+             events.append("drain_start")
+-            orig_drain()
++            ok = orig_drain()
++            assert ok is True
+             assert wd_ref.is_alive(), "watchdog exited prematurely during GPU stream drainage"
+             events.append("drain_done")
++            return ok
+ 
+         monkeypatch.setattr(host, "_drain_gpu_streams", tracked_drain)
+         unregister_calls = []
+@@ -794,8 +796,9 @@ def test_watchdog_detects_latched_abort_and_unblocks_memop_wait(device, ring, mo
+             host2._wd_thread = stuck_wd
+             # Fast-return join so test doesn't wait 5 seconds, leaving stuck_wd alive
+             monkeypatch.setattr(stuck_wd, "join", lambda timeout = None: None)
+-            unreg2, shm2_closed = [], []
++            unreg2, shm2_closed, atexit2_unreg = [], [], []
+             monkeypatch.setattr(mch, "cuda_host_unregister", lambda ptr: unreg2.append(ptr))
++            monkeypatch.setattr(mch.cleanupper, "unregister_atexit", lambda fn: atexit2_unreg.append(fn))
+             host2.shm = SimpleNamespace(
+                 close = lambda: shm2_closed.append("close"),
+                 unlink = lambda: shm2_closed.append("unlink"),
+@@ -805,6 +808,7 @@ def test_watchdog_detects_latched_abort_and_unblocks_memop_wait(device, ring, mo
+             assert not host2.started
+             assert unreg2 == [], "must not unregister shm while watchdog is still alive"
+             assert shm2_closed == [], "must not close/unlink shm while watchdog is still alive"
++            assert atexit2_unreg == [], "must not drop atexit cleanup hook while shm is unreleased"
+             assert host2.shm is not None
+         finally:
+             stuck_gate.set()
+@@ -833,7 +837,8 @@ def test_watchdog_detects_latched_abort_and_unblocks_memop_wait(device, ring, mo
+         for wdelta in (0, 15, 16, mch.MOE_STAGE_RING + 16):
+             assert _s32(poison_w - (seq_wrap + wdelta)) >= 0
+ 
+-        # Live GPU check across 0xFFFFFFF0 -> 0x100000100 on slot 2
++        # Live GPU check across 0xFFFFFFF0 -> 0x100000100 on slot 2 (portable across
++        # ROCm 64-bit flags and CUDA 32-bit cyclic flags)
+         slot2 = ring.slots[2]
+         ring.u32[32] = 0
+         ring.set_flag(1, 2, seq_wrap)
+@@ -842,10 +847,15 @@ def test_watchdog_detects_latched_abort_and_unblocks_memop_wait(device, ring, mo
+         host_w.seq = seq_wrap
+         host_w.wseq = seq_wrap
+         host_w.poison("wraparound check")
+-        assert ring.flag_u64(1, 2) == poison_s
+-        assert ring.flag_u64(2, 2) == poison_s
+-        # Subsequent memop waits at 0xFFFFFFF0, 0xFFFFFFFF, and 0x100000000 all pass cleanly
+-        for target in (seq_wrap, 0xFFFFFFFF, 0x100000000, poison_s):
++        assert (ring.flag_u64(1, 2) & 0xFFFFFFFF) == (poison_s & 0xFFFFFFFF)
++        assert (ring.flag_u64(2, 2) & 0xFFFFFFFF) == (poison_s & 0xFFFFFFFF)
++        if torch.version.hip is not None:
++            assert ring.flag_u64(1, 2) == poison_s
++            assert ring.flag_u64(2, 2) == poison_s
++            wait_targets = (seq_wrap, 0xFFFFFFFF, 0x100000000, poison_s)
++        else:
++            wait_targets = (seq_wrap, 0xFFFFFFFF, 0, poison_s & 0xFFFFFFFF)
++        for target in wait_targets:
+             ext.exl3_moe_flag_wait(slot2["done"], target, ring.abort_dev)
+             ext.exl3_moe_flag_wait(slot2["consumed"], target, ring.abort_dev)
+         torch.cuda.synchronize(device)
+@@ -860,6 +870,69 @@ def test_watchdog_detects_latched_abort_and_unblocks_memop_wait(device, ring, mo
+         ext.exl3_moe_cpu_set_memops(MOE_MEMOPS)
+ 
+ 
++def test_shutdown_failed_drain_keeps_watchdog_and_shm_and_atexit(device, ring, monkeypatch):
++    """If _drain_gpu_streams() cannot confirm GPU completion (torch.cuda.synchronize raises),
++    shutdown() must poison the host, keep the watchdog alive, keep seq/wseq intact, and skip
++    cuda_host_unregister / shm.close / shm.unlink / unregister_atexit until a clean drain."""
++    from types import SimpleNamespace
++    import exllamav3.model.moe_cpu_host as mch
++
++    host = _make_fake_host(ring, device)
++    host.proc = SimpleNamespace(is_alive = lambda: True)
++    host.conn = None
++    host._watchdog_interval = 0.01
++    host.seq = 12
++    host.wseq = 5
++    # Verify _drain_gpu_streams discovers both int and torch.device keys
++    host.sstate = {0: {}, device: {}}
++    host._start_watchdog()
++    wd_ref = host._wd_thread
++    unreg, shm_ops, atexit_unreg = [], [], []
++    try:
++        monkeypatch.setattr(mch, "cuda_host_unregister", lambda ptr: unreg.append(ptr))
++        monkeypatch.setattr(mch.cleanupper, "unregister_atexit", lambda fn: atexit_unreg.append(fn))
++        host.shm = SimpleNamespace(
++            close = lambda: shm_ops.append("close"),
++            unlink = lambda: shm_ops.append("unlink"),
++        )
++        # 1. Simulate GPU synchronize failure during shutdown()
++        sync_devs = []
++        def failing_sync(dev_idx = None):
++            sync_devs.append(dev_idx)
++            raise RuntimeError("cudaErrorIllegalAddress")
++        monkeypatch.setattr(torch.cuda, "synchronize", failing_sync)
++        host.proc = None
++
++        host.shutdown()
++        assert 0 in sync_devs
++        assert host._poisoned and ring.abort_val == 1
++        assert host.started, "host.started must stay True while watchdog remains active"
++        assert wd_ref.is_alive() and not host._wd_stop.is_set(), \
++            "watchdog must stay alive when GPU drain fails"
++        assert host.seq == 12 and host.wseq == 5, \
++            "seq/wseq must be preserved for active watchdog poison offsets"
++        assert unreg == [], "must not unregister host-mapped shm when GPU drain failed"
++        assert shm_ops == [], "must not close/unlink shm when GPU drain failed"
++        assert atexit_unreg == [], "must not drop atexit cleanup hook while shm is unreleased"
++        assert host.shm is not None
++
++        # 2. Once synchronize succeeds on a subsequent shutdown() retry, everything tears down
++        monkeypatch.setattr(torch.cuda, "synchronize", lambda dev_idx = None: None)
++        host.shutdown()
++        assert not host.started
++        assert not wd_ref.is_alive()
++        assert unreg == [ring.base_ptr]
++        assert shm_ops == ["close", "unlink"]
++        assert atexit_unreg == [host.shutdown]
++        assert host.shm is None
++    finally:
++        if getattr(host, "_wd_stop", None) is not None:
++            host._wd_stop.set()
++        if wd_ref is not None and wd_ref.is_alive():
++            wd_ref.join(timeout = 2.0)
++        host.v_abort = host.v_jobs_tail = host.v_jobs_head = host.slots = host.shm = None
++
++
+ def test_finish_prefill_wconsumed_event_failure_poisons_host(device, ring, monkeypatch):
+     """If recording wconsumed_ev[ws] fails in finish_prefill's finally block, the host must
+     be poisoned so the stage ring cannot be reused without a completion dependency."""

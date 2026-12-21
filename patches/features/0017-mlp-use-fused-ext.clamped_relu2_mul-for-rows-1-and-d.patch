@@ -1,0 +1,105 @@
+From ae1e9cfd400a285c17a3ff1781b429ecb835a378 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:23:05 +0530
+Subject: [PATCH 17/28] mlp: use fused ext.clamped_relu2_mul for rows > 1 and
+ drop dead y read
+
+MLP.forward previously fell back to a 7-kernel PyTorch lambda for
+clamped_relu2 whenever bsz*q_len > 1 (224 launches / ~0.40ms GPU + host
+dispatch overhead across NemoChonk 32 shared/dense MLPs on every bs2,
+MTP, DFlash2 verify, and prefill pass). Dispatching directly to fused
+in-place ext.clamped_relu2_mul and skipping the unused y operand load
+in act_mul_kernel_{h,f}<ACT_CLAMPED_RELU2> removes 224 launches/step
+and lifts NO_DRAFT bs2 from 120.0 -> 125.4 tok/s (+4.5%).
+---
+ .../exllamav3_ext/activation_kernels.cuh      | 32 ++++++++++---------
+ exllamav3/modules/mlp.py                      |  8 ++++-
+ 2 files changed, 24 insertions(+), 16 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/activation_kernels.cuh b/exllamav3/exllamav3_ext/activation_kernels.cuh
+index 358b4afe..45bab1f2 100644
+--- a/exllamav3/exllamav3_ext/activation_kernels.cuh
++++ b/exllamav3/exllamav3_ext/activation_kernels.cuh
+@@ -173,23 +173,24 @@ void act_mul_kernel_h
+     if (idx >= numel / 2) return;
+ 
+     half2 x2 = ((const half2*) x)[idx];
+-    half2 y2 = ((const half2*) y)[idx];
+ 
+-    if constexpr (activation_type == ACT_SILU_OAI)
++    if constexpr (activation_type == ACT_CLAMPED_RELU2)
+     {
+         float2 xf = __half22float2(x2);
+-        float2 yf = __half22float2(y2);
+-        xf.x = _oai_swiglu(xf.x, yf.x, act_limit);
+-        xf.y = _oai_swiglu(xf.y, yf.y, act_limit);
++        xf.x = _clamped_relu2(xf.x, act_limit);
++        xf.y = _clamped_relu2(xf.y, act_limit);
+         ((half2*) z)[idx] = __float22half2_rn(xf);
+         return;
+     }
+ 
+-    if constexpr (activation_type == ACT_CLAMPED_RELU2)
++    half2 y2 = ((const half2*) y)[idx];
++
++    if constexpr (activation_type == ACT_SILU_OAI)
+     {
+         float2 xf = __half22float2(x2);
+-        xf.x = _clamped_relu2(xf.x, act_limit);
+-        xf.y = _clamped_relu2(xf.y, act_limit);
++        float2 yf = __half22float2(y2);
++        xf.x = _oai_swiglu(xf.x, yf.x, act_limit);
++        xf.y = _oai_swiglu(xf.y, yf.y, act_limit);
+         ((half2*) z)[idx] = __float22half2_rn(xf);
+         return;
+     }
+@@ -229,22 +230,23 @@ void act_mul_kernel_f
+     if (idx >= numel / 2) return;
+ 
+     float2 x2 = ((const float2*) x)[idx];
+-    float2 y2 = ((const float2*) y)[idx];
+ 
+-    if constexpr (activation_type == ACT_SILU_OAI)
++    if constexpr (activation_type == ACT_CLAMPED_RELU2)
+     {
+-        x2.x = _oai_swiglu(x2.x, y2.x, act_limit);
+-        x2.y = _oai_swiglu(x2.y, y2.y, act_limit);
++        x2.x = _clamped_relu2(x2.x, act_limit);
++        x2.y = _clamped_relu2(x2.y, act_limit);
+         half2 r = __float22half2_rn(x2);
+         r = clamp_half2_to_finite(r);
+         ((half2*) z)[idx] = r;
+         return;
+     }
+ 
+-    if constexpr (activation_type == ACT_CLAMPED_RELU2)
++    float2 y2 = ((const float2*) y)[idx];
++
++    if constexpr (activation_type == ACT_SILU_OAI)
+     {
+-        x2.x = _clamped_relu2(x2.x, act_limit);
+-        x2.y = _clamped_relu2(x2.y, act_limit);
++        x2.x = _oai_swiglu(x2.x, y2.x, act_limit);
++        x2.y = _oai_swiglu(x2.y, y2.y, act_limit);
+         half2 r = __float22half2_rn(x2);
+         r = clamp_half2_to_finite(r);
+         ((half2*) z)[idx] = r;
+diff --git a/exllamav3/modules/mlp.py b/exllamav3/modules/mlp.py
+index c4bf5f43..479e2428 100644
+--- a/exllamav3/modules/mlp.py
++++ b/exllamav3/modules/mlp.py
+@@ -354,7 +354,13 @@ class MLP(Module):
+             case "relu2": self.activation_fn_call = lambda x: torch.square(F.relu(x))
+             case "clamped_relu2":
+                 c = float(act_limit) if act_limit else 16.0
+-                self.activation_fn_call = lambda x, _c = c: torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
++                def _clamped_relu2(x, _c = c):
++                    if x.is_cuda and x.dtype in (torch.float16, torch.float32) and x.is_contiguous() and (x.numel() & 1) == 0:
++                        out = x if x.dtype == torch.float16 else torch.empty_like(x, dtype = torch.half)
++                        ext.clamped_relu2_mul(x, x, out, _c)
++                        return out
++                    return torch.square(F.relu(_c * torch.tanh(x.float() / _c))).to(x.dtype)
++                self.activation_fn_call = _clamped_relu2
+             case "xielu": self.activation_fn_call = self.act_xielu
+ 
+         self.tp_reduce = False

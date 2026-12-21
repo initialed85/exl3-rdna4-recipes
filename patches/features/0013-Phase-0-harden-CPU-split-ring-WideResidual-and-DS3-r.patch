@@ -1,0 +1,3091 @@
+From 929c7d19ac72115e20366dbb60c9343290208f90 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:31:53 +0530
+Subject: [PATCH 13/28] Phase 0: harden CPU split ring, WideResidual, and DS3
+ routing (P0/P1 audit fixes)
+
+Fixes every P0 and P1 finding from the 1bec38bf..118c7d3c audit:
+- Ring slot lifecycle: single-terminal-op collect/discard for fused, copy, and
+  streamed-prefill handles in try/finally across TransformerBlock and BlockSparseMLP,
+  poisoning MoeCpuHost if discard fails on a dead GPU context.
+- Real elapsed-time wait deadline via globaltimer_ns() + tiered ROCm __nanosleep;
+  block-uniform failure status in moe_split_issue_kernel / moe_split_collect_add_flags_kernel
+  so aborted/timed-out waits never overwrite staging, never add stale h_out, and never
+  publish consumed; atomic abort-first poison_unblock ordering; health checks on end_pass
+  and Generator._sync_verify_pass.
+- Disable early CPU MoE issue when fuse_in is active on single-stream blocks so early
+  routing never reads an incomplete residual.
+- Flush WideResidual hc_pending before cross-device prepare_for_device transfers and
+  before storage-replacing dtype casts in TransformerBlock; guard HyperConnection and
+  GatedResidual against WideResidual tagged pending records; preserve hc_pending on
+  wr_site failure and clean moe_defer_shared in try/finally.
+- CUDA portability: make RGEMV_ROWS_MAX unconditional, gate single-warp fused DS3
+  routing to ROCm with CUDA fallback to routing_proj_f32 + routing_ds3_group; verify
+  CUDA preprocessing clean.
+- Stream-isolate GTensorCache non-default workspaces and per-stream DS3 route_counter /
+  bsz-1 buffers; harden fused router arrival barrier with device/agent acquire-release
+  semantics and __ldcg.
+- Reject CUDA/HIP graph capture on CPU split handoff calls before mutating jobs_tail.
+- Complete wr_site (H=2..4 bf16, paired dtype fallback, alignment/device/dim>0/cuda_check)
+  and routing_ds3_bsz1_fused argument validation.
+- Match 64-bit host/GPU atomic flag loads in moe_handoff.cu worker & stager.
+- Add comprehensive unit tests covering all Phase 0 invariants.
+---
+ exllamav3/exllamav3_ext/bindings.cpp          |   8 +-
+ exllamav3/exllamav3_ext/cpu/moe_handoff.cu    | 263 ++++++++++++--
+ exllamav3/exllamav3_ext/cpu/moe_handoff.h     |   7 +
+ exllamav3/exllamav3_ext/norm.cu               |  36 +-
+ exllamav3/exllamav3_ext/rocm/compat.h         |  12 +-
+ exllamav3/exllamav3_ext/routing.cu            | 218 ++++++++----
+ exllamav3/exllamav3_ext/routing.cuh           |   9 +-
+ exllamav3/generator/generator.py              |   3 +
+ exllamav3/model/model_ls.py                   |   4 +
+ exllamav3/model/moe_cpu_host.py               | 281 ++++++++++-----
+ exllamav3/modules/block_sparse_mlp.py         |  23 +-
+ exllamav3/modules/block_sparse_mlp_cpu.py     |  12 +
+ exllamav3/modules/block_sparse_mlp_routing.py |  50 ++-
+ exllamav3/modules/hyperconnections.py         |  91 +++--
+ exllamav3/modules/module.py                   |   5 +
+ exllamav3/modules/transformer.py              | 321 +++++++++---------
+ exllamav3/util/tensor.py                      |   4 +
+ .../kernels/hyperconnections/test_wr_site.py  |  90 ++++-
+ .../kernels/routing/test_routing_ds3_fused.py | 140 ++++++++
+ tests/modules/test_nemochonk_moe_early.py     | 180 ++++++++++
+ tests/moe_cpu/test_moe_split_safety.py        | 301 ++++++++++++++++
+ 21 files changed, 1680 insertions(+), 378 deletions(-)
+ create mode 100644 tests/kernels/routing/test_routing_ds3_fused.py
+ create mode 100644 tests/moe_cpu/test_moe_split_safety.py
+
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 650f25b7..096139bc 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -136,7 +136,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("routing_sel_norm", &routing_sel_norm, "routing_sel_norm");
+     m.def("moe_split_map", &moe_split_map, "moe_split_map");
+     m.def("moe_split_issue", &moe_split_issue, "moe_split_issue");
+-    m.def("moe_split_collect_add", &moe_split_collect_add, "moe_split_collect_add");
++    m.def("moe_split_collect_add", &moe_split_collect_add, "moe_split_collect_add",
++          py::arg("final_out"), py::arg("h_out_ptr"), py::arg("dev_count"),
++          py::arg("slot_idx"), py::arg("ho"), py::arg("abort_flag") = 0);
+     m.def("dsv4_compress", &dsv4_compress, "dsv4_compress");
+     m.def("dsv4_pool_quant_scatter", &dsv4_pool_quant_scatter, "dsv4_pool_quant_scatter");
+     m.def("dsv4_ring_append", &dsv4_ring_append, "dsv4_ring_append");
+@@ -260,6 +262,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("exl3_moe_flag_wait", &exl3_moe_flag_wait, "exl3_moe_flag_wait");
+     m.def("exl3_moe_split_issue_fused", &exl3_moe_split_issue_fused, "exl3_moe_split_issue_fused");
+     m.def("exl3_moe_split_collect_fused", &exl3_moe_split_collect_fused, "exl3_moe_split_collect_fused");
++    m.def("exl3_moe_split_discard", &exl3_moe_split_discard, "exl3_moe_split_discard");
++    m.def("exl3_moe_host_poison_unblock", &exl3_moe_host_poison_unblock, "exl3_moe_host_poison_unblock");
++    m.def("exl3_moe_set_wait_timeout_ns", &exl3_moe_set_wait_timeout_ns, "exl3_moe_set_wait_timeout_ns");
++    m.def("exl3_moe_get_wait_timeout_ns", &exl3_moe_get_wait_timeout_ns, "exl3_moe_get_wait_timeout_ns");
+     m.def("moe_unswizzle_trellis", &moe_unswizzle_trellis, "moe_unswizzle_trellis",
+           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+           py::arg("group") = 0, py::arg("planar") = 0);
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_handoff.cu b/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
+index 15ce840b..7ffcd5d4 100644
+--- a/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
++++ b/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
+@@ -11,6 +11,7 @@
+ #include <thread>
+ 
+ #include "../ptx.cuh"
++#include "../util.cuh"
+ 
+ #ifdef __linux__
+ #include <dlfcn.h>
+@@ -39,27 +40,91 @@ __global__ void moe_flag_write_kernel(moe_flag_t* flag, moe_flag_t value)
+ }
+ 
+ // Fallback for when the stream memory operations are unavailable or disabled
+-__global__ void moe_flag_wait_kernel(moe_flag_t* flag, moe_flag_t value, uint32_t* abort_flag)
++__global__ void moe_flag_wait_kernel(moe_flag_t* flag, moe_flag_t value, uint32_t* abort_flag, uint64_t timeout_ns)
+ {
+-    uint64_t sleep = MOE_SLEEP_MIN;
+-    uint64_t waited = 0;
++    if (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0) return;
++#if MOE_FLAG_BITS == 64
++    if (ldg_acquire_sys_u64(flag) >= value) return;
++#else
++    if ((int32_t)((uint32_t) ldg_acquire_sys_u32(flag) - value) >= 0) return;
++#endif
++    const uint64_t t0 = globaltimer_ns();
++    uint32_t sleep = MOE_SLEEP_MIN;
+     while (true)
+     {
++        if (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0) return;
+ #if MOE_FLAG_BITS == 64
+         if (ldg_acquire_sys_u64(flag) >= value) return;
+ #else
+         uint32_t v = (uint32_t) ldg_acquire_sys_u32(flag);
+         if ((int32_t)(v - value) >= 0) return;
+ #endif
++        if (globaltimer_ns() - t0 > timeout_ns)
++        {
++            if (abort_flag) stg_release_sys_u32(abort_flag, 1);
++            return;
++        }
+         __nanosleep(sleep);
+-        waited += sleep;
+         if (sleep < MOE_SLEEP_MAX) sleep <<= 1;
+-        if (waited > MOE_WAIT_TIMEOUT_NS)
++    }
++}
++
++// Terminal discard op for a cancelled / unwinding split job: wait for worker done_flag, then
++// publish consumed_flag ONLY if the wait succeeded without abort or timeout.
++__global__ void moe_split_discard_kernel
++(
++    const moe_flag_t* done_flag,
++    moe_flag_t seq,
++    moe_flag_t* consumed_flag,
++    uint32_t* abort_flag,
++    uint64_t timeout_ns
++)
++{
++    if (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0) return;
++    bool ok = false;
++#if MOE_FLAG_BITS == 64
++    if (ldg_acquire_sys_u64(done_flag) >= seq)
++        ok = !(abort_flag && ldg_acquire_sys_u32(abort_flag) != 0);
++#else
++    if ((int32_t)((uint32_t) ldg_acquire_sys_u32(done_flag) - seq) >= 0)
++        ok = !(abort_flag && ldg_acquire_sys_u32(abort_flag) != 0);
++#endif
++    if (!ok)
++    {
++        const uint64_t t0 = globaltimer_ns();
++        uint32_t sleep = MOE_SLEEP_MIN;
++        while (true)
+         {
+-            stg_release_sys_u32(abort_flag, 1);
+-            return;
++            if (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0) return;
++#if MOE_FLAG_BITS == 64
++            if (ldg_acquire_sys_u64(done_flag) >= seq)
++            {
++                ok = !(abort_flag && ldg_acquire_sys_u32(abort_flag) != 0);
++                break;
++            }
++#else
++            uint32_t v = (uint32_t) ldg_acquire_sys_u32(done_flag);
++            if ((int32_t)(v - seq) >= 0)
++            {
++                ok = !(abort_flag && ldg_acquire_sys_u32(abort_flag) != 0);
++                break;
++            }
++#endif
++            if (globaltimer_ns() - t0 > timeout_ns)
++            {
++                if (abort_flag) stg_release_sys_u32(abort_flag, 1);
++                return;
++            }
++            __nanosleep(sleep);
++            if (sleep < MOE_SLEEP_MAX) sleep <<= 1;
+         }
+     }
++    if (!ok) return;
++#if MOE_FLAG_BITS == 64
++    stg_release_sys_u64(consumed_flag, seq);
++#else
++    stg_release_sys_u32(consumed_flag, seq);
++#endif
+ }
+ 
+ // Stream memory operations: same semantics as the flag kernels (CU_STREAM_WAIT_VALUE_GEQ is
+@@ -120,6 +185,16 @@ struct MemOps
+ MemOps& memops() { static MemOps m; return m; }
+ std::atomic<bool> g_memops_ok { true };
+ std::atomic<bool> g_memops_enabled { true };
++std::atomic<uint64_t> g_wait_timeout_ns { MOE_WAIT_TIMEOUT_NS };
++
++inline void reject_stream_capture(cudaStream_t stream, const char* op)
++{
++    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
++    cudaError_t err = cudaStreamIsCapturing(stream, &cap_st);
++    TORCH_CHECK(err == cudaSuccess, op, ": cudaStreamIsCapturing failed");
++    TORCH_CHECK(cap_st == cudaStreamCaptureStatusNone,
++                op, ": CPU MoE split handoff cannot be captured inside a CUDA/HIP graph");
++}
+ 
+ inline uint32_t load_acquire_u32(const uint32_t* p)
+ {
+@@ -141,8 +216,74 @@ inline void store_release_u32(uint32_t* p, uint32_t v)
+ #endif
+ }
+ 
++inline uint64_t load_acquire_flag(const uint32_t* p)
++{
++#if MOE_FLAG_BITS == 64
++#if defined(_MSC_VER) && !defined(__clang__)
++    return static_cast<uint64_t>(_InterlockedCompareExchange64(
++        reinterpret_cast<volatile long long*>(const_cast<uint32_t*>(p)), 0LL, 0LL));
++#else
++    return __atomic_load_n(reinterpret_cast<const uint64_t*>(p), __ATOMIC_ACQUIRE);
++#endif
++#else
++    return static_cast<uint64_t>(load_acquire_u32(p));
++#endif
++}
++
++inline void store_release_flag_val(uint32_t* p, uint64_t v)
++{
++#if MOE_FLAG_BITS == 64
++#if defined(_MSC_VER) && !defined(__clang__)
++    (void)_InterlockedExchange64(reinterpret_cast<volatile long long*>(p), static_cast<long long>(v));
++#else
++    __atomic_store_n(reinterpret_cast<uint64_t*>(p), v, __ATOMIC_RELEASE);
++#endif
++#else
++    store_release_u32(p, static_cast<uint32_t>(v));
++#endif
++}
++
+ } // namespace
+ 
++void exl3_moe_set_wait_timeout_ns(int64_t timeout_ns)
++{
++    TORCH_CHECK(timeout_ns > 0, "exl3_moe_set_wait_timeout_ns: timeout_ns must be positive");
++    g_wait_timeout_ns.store(static_cast<uint64_t>(timeout_ns), std::memory_order_relaxed);
++}
++
++int64_t exl3_moe_get_wait_timeout_ns()
++{
++    return static_cast<int64_t>(g_wait_timeout_ns.load(std::memory_order_relaxed));
++}
++
++void exl3_moe_host_poison_unblock(uintptr_t shm_base, int64_t seq, int64_t wseq)
++{
++    if (!shm_base) return;
++    uint8_t* base = reinterpret_cast<uint8_t*>(shm_base);
++    uint32_t* abort_ptr = reinterpret_cast<uint32_t*>(base + 128);
++    // Publish abort FIRST so any GPU waiter unblocked below immediately observes abort == 1
++    // and bails out without touching slot payloads or adding stale data.
++    store_release_u32(abort_ptr, 1u);
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++
++    uint32_t* done = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET + 64 * MOE_MAX_SLOTS);
++    uint32_t* consumed = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET + 2 * 64 * MOE_MAX_SLOTS);
++    uint32_t* stage_done = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET + 3 * 64 * MOE_MAX_SLOTS);
++    uint32_t* pinned_free = reinterpret_cast<uint32_t*>(base + MOE_SLOT_FLAGS_OFFSET + 3 * 64 * MOE_MAX_SLOTS + 64 * MOE_MAX_WSLOTS);
++    const uint64_t s = static_cast<uint64_t>(seq);
++    const uint64_t ws = static_cast<uint64_t>(wseq);
++    for (int i = 0; i < MOE_MAX_SLOTS; ++i)
++    {
++        store_release_flag_val(done + size_t(i) * 16, s);
++        store_release_flag_val(consumed + size_t(i) * 16, s);
++    }
++    for (int i = 0; i < MOE_MAX_WSLOTS; ++i)
++    {
++        store_release_flag_val(stage_done + size_t(i) * 16, ws);
++        store_release_flag_val(pinned_free + size_t(i) * 16, ws);
++    }
++}
++
+ void exl3_moe_cpu_set_memops(bool enabled)
+ {
+     g_memops_enabled.store(enabled, std::memory_order_relaxed);
+@@ -151,6 +292,7 @@ void exl3_moe_cpu_set_memops(bool enabled)
+ void exl3_moe_flag_write(uintptr_t flag, int64_t value)
+ {
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    reject_stream_capture(stream, "exl3_moe_flag_write");
+     MemOps& m = memops();
+     if (m.resolved && g_memops_enabled.load(std::memory_order_relaxed)
+         && g_memops_ok.load(std::memory_order_relaxed))
+@@ -165,11 +307,13 @@ void exl3_moe_flag_write(uintptr_t flag, int64_t value)
+         g_memops_ok.store(false, std::memory_order_relaxed);
+     }
+     moe_flag_write_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<moe_flag_t*>(flag), static_cast<moe_flag_t>(value));
++    cuda_check(cudaPeekAtLastError());
+ }
+ 
+ void exl3_moe_flag_wait(uintptr_t flag, int64_t value, uintptr_t abort_flag)
+ {
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    reject_stream_capture(stream, "exl3_moe_flag_wait");
+     MemOps& m = memops();
+     if (m.resolved && g_memops_enabled.load(std::memory_order_relaxed)
+         && g_memops_ok.load(std::memory_order_relaxed))
+@@ -188,12 +332,37 @@ void exl3_moe_flag_wait(uintptr_t flag, int64_t value, uintptr_t abort_flag)
+ #endif
+         g_memops_ok.store(false, std::memory_order_relaxed);
+     }
++    const uint64_t timeout_ns = g_wait_timeout_ns.load(std::memory_order_relaxed);
+     moe_flag_wait_kernel<<<1, 1, 0, stream>>>
+     (
+         reinterpret_cast<moe_flag_t*>(flag),
+         static_cast<moe_flag_t>(value),
+-        reinterpret_cast<uint32_t*>(abort_flag)
++        reinterpret_cast<uint32_t*>(abort_flag),
++        timeout_ns
+     );
++    cuda_check(cudaPeekAtLastError());
++}
++
++void exl3_moe_split_discard
++(
++    uintptr_t done_flag,
++    int64_t seq,
++    uintptr_t consumed_flag,
++    uintptr_t abort_flag
++)
++{
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    reject_stream_capture(stream, "exl3_moe_split_discard");
++    const uint64_t timeout_ns = g_wait_timeout_ns.load(std::memory_order_relaxed);
++    moe_split_discard_kernel<<<1, 1, 0, stream>>>
++    (
++        reinterpret_cast<const moe_flag_t*>(done_flag),
++        static_cast<moe_flag_t>(seq),
++        reinterpret_cast<moe_flag_t*>(consumed_flag),
++        reinterpret_cast<uint32_t*>(abort_flag),
++        timeout_ns
++    );
++    cuda_check(cudaPeekAtLastError());
+ }
+ 
+ // ---- fused split issue / collect -----------------------------------------------------------
+@@ -221,6 +390,7 @@ inline void flag_write_on(cudaStream_t stream, uintptr_t flag, int64_t value)
+         g_memops_ok.store(false, std::memory_order_relaxed);
+     }
+     moe_flag_write_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<moe_flag_t*>(flag), static_cast<moe_flag_t>(value));
++    cuda_check(cudaPeekAtLastError());
+ }
+ 
+ inline void flag_wait_on(cudaStream_t stream, uintptr_t flag, int64_t value, uintptr_t abort_flag)
+@@ -236,8 +406,11 @@ inline void flag_wait_on(cudaStream_t stream, uintptr_t flag, int64_t value, uin
+ #endif
+         g_memops_ok.store(false, std::memory_order_relaxed);
+     }
++    const uint64_t timeout_ns = g_wait_timeout_ns.load(std::memory_order_relaxed);
+     moe_flag_wait_kernel<<<1, 1, 0, stream>>>(
+-        reinterpret_cast<moe_flag_t*>(flag), static_cast<moe_flag_t>(value), reinterpret_cast<uint32_t*>(abort_flag));
++        reinterpret_cast<moe_flag_t*>(flag), static_cast<moe_flag_t>(value),
++        reinterpret_cast<uint32_t*>(abort_flag), timeout_ns);
++    cuda_check(cudaPeekAtLastError());
+ }
+ 
+ // Flag-kernel mode (the stream memops off or unavailable, 64-bit flags): fold the flag wait / write into the
+@@ -282,7 +455,30 @@ bool exl3_moe_split_issue_fused
+     uintptr_t abort_flag
+ )
+ {
++    TORCH_CHECK(y.is_cuda() && sel.is_cuda() && w.is_cuda() && dev_count.is_cuda(),
++                "exl3_moe_split_issue_fused: tensors must be on CUDA/HIP");
++    const c10::Device dev = y.device();
++    TORCH_CHECK(sel.device() == dev && w.device() == dev && dev_count.device() == dev &&
++                (!map.has_value() || (map->is_cuda() && map->device() == dev && map->is_contiguous())) &&
++                (!hist.has_value() || (hist->is_cuda() && hist->device() == dev && hist->is_contiguous())),
++                "exl3_moe_split_issue_fused: all tensors must be contiguous and on the same GPU device");
++    TORCH_CHECK(sel.scalar_type() == at::kLong && y.scalar_type() == at::kHalf &&
++                w.scalar_type() == at::kHalf && dev_count.scalar_type() == at::kInt &&
++                sel.is_contiguous() && y.is_contiguous() && w.is_contiguous() && dev_count.is_contiguous() &&
++                y.dim() == 2 && map.has_value() == hist.has_value() &&
++                (!map.has_value() || map->scalar_type() == at::kLong) &&
++                (!hist.has_value() || hist->scalar_type() == at::kFloat) &&
++                slot >= 0 && slot < dev_count.numel() &&
++                w.numel() == sel.numel() && (y.size(0) ? sel.numel() % y.size(0) == 0 : sel.numel() == 0),
++                "exl3_moe_split_issue_fused: invalid tensor argument");
++
++    const at::cuda::OptionalCUDAGuard device_guard(dev);
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
++    reject_stream_capture(stream, "exl3_moe_split_issue_fused");
++
+     uint8_t* base = reinterpret_cast<uint8_t*>(shm_base);
++    uint32_t* abort_host = reinterpret_cast<uint32_t*>(base + 128);
++    TORCH_CHECK(load_acquire_u32(abort_host) == 0, "CPU MoE worker aborted/poisoned");
+     uint32_t* jobs_tail = reinterpret_cast<uint32_t*>(base + 256);
+     uint32_t* jobs_head = reinterpret_cast<uint32_t*>(base + 320);
+     MoeJob* jobs = reinterpret_cast<MoeJob*>(base + MOE_CTRL_JOBS_OFFSET);
+@@ -299,18 +495,27 @@ bool exl3_moe_split_issue_fused
+     job.kind = MOE_JOB_KIND_COMPUTE_GATED;
+     store_release_u32(jobs_tail, tail + 1);
+ 
+-    const at::cuda::OptionalCUDAGuard device_guard(y.device());
+-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
+-    if (flags_fold())
++    const uint64_t timeout_ns = g_wait_timeout_ns.load(std::memory_order_relaxed);
++    try
+     {
++        if (flags_fold())
++        {
++            moe_split_issue_flags(sel, map, hist, y, w, h_sel_ptr, h_x_ptr, h_w_ptr, dev_count, slot, hi, first_cpu,
++                                  consumed_flag, prev_seq, data_ready_flag, seq, abort_flag, timeout_ns);
++            return true;
++        }
++        if (prev_seq) flag_wait_on(stream, consumed_flag, prev_seq, abort_flag);
+         moe_split_issue_flags(sel, map, hist, y, w, h_sel_ptr, h_x_ptr, h_w_ptr, dev_count, slot, hi, first_cpu,
+-                              consumed_flag, prev_seq, data_ready_flag, seq, abort_flag);
++                              0, 0, 0, 0, abort_flag, timeout_ns);
++        flag_write_on(stream, data_ready_flag, seq);
+         return true;
+     }
+-    if (prev_seq) flag_wait_on(stream, consumed_flag, prev_seq, abort_flag);
+-    moe_split_issue(sel, map, hist, y, w, h_sel_ptr, h_x_ptr, h_w_ptr, dev_count, slot, hi, first_cpu);
+-    flag_write_on(stream, data_ready_flag, seq);
+-    return true;
++    catch (...)
++    {
++        // Descriptor was already published to jobs_tail: poison the ring so neither worker nor GPU hangs
++        store_release_u32(abort_host, 1u);
++        throw;
++    }
+ }
+ 
+ void exl3_moe_split_collect_fused
+@@ -328,13 +533,15 @@ void exl3_moe_split_collect_fused
+ {
+     const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream(final_out.get_device()).stream();
++    reject_stream_capture(stream, "exl3_moe_split_collect_fused");
++    const uint64_t timeout_ns = g_wait_timeout_ns.load(std::memory_order_relaxed);
+     if (flags_fold())
+     {
+-        moe_split_collect_add_flags(final_out, h_out_ptr, dev_count, slot, ho, done_flag, seq, consumed_flag, abort_flag);
++        moe_split_collect_add_flags(final_out, h_out_ptr, dev_count, slot, ho, done_flag, seq, consumed_flag, abort_flag, timeout_ns);
+         return;
+     }
+     flag_wait_on(stream, done_flag, seq, abort_flag);
+-    moe_split_collect_add(final_out, h_out_ptr, dev_count, slot, ho);
++    moe_split_collect_add(final_out, h_out_ptr, dev_count, slot, ho, abort_flag);
+     // Consumption is published AFTER the readback on this same stream: the slot's next tenant
+     // (possibly issuing from another device) gates on it
+     flag_write_on(stream, consumed_flag, seq);
+@@ -436,6 +643,7 @@ void exl3_moe_cpu_worker_run
+     uint32_t* quit = reinterpret_cast<uint32_t*>(base + 0);
+     uint32_t* pass_wake = reinterpret_cast<uint32_t*>(base + 64);
+     uint32_t* hot = reinterpret_cast<uint32_t*>(base + 68);
++    uint32_t* abort_ptr = reinterpret_cast<uint32_t*>(base + 128);
+     uint32_t* ready = reinterpret_cast<uint32_t*>(base + 192);
+     uint32_t* jobs_tail = reinterpret_cast<uint32_t*>(base + 256);
+     uint32_t* jobs_head = reinterpret_cast<uint32_t*>(base + 320);
+@@ -486,13 +694,15 @@ void exl3_moe_cpu_worker_run
+             shead++;
+             store_release_u32(stage_head, shead);
+ 
+-            // Wait until the slot's previous tenant has been DMA'd out (low half of the flag, cyclically)
++            // Wait until the slot's previous tenant has been DMA'd out (matching GPU atomic flag width)
+             uint32_t* pf = pinned_free + size_t(job.slot) * 16;
+-            while ((int32_t)(load_acquire_u32(pf) - job.prev_seq) < 0)
++            while ((int32_t)((uint32_t) load_acquire_flag(pf) - job.prev_seq) < 0)
+             {
+                 if (load_acquire_u32(quit)) return;
++                if (load_acquire_u32(abort_ptr)) { moe_nap_us(1000); continue; }
+                 cpu_pause_();
+             }
++            if (load_acquire_u32(abort_ptr)) continue;
+             exl3_moe_cpu_stage_experts(
+                 static_cast<int64_t>(job.layer),
+                 job.experts,
+@@ -593,13 +803,20 @@ void exl3_moe_cpu_worker_run
+ 
+         const auto hp_t0 = std::chrono::steady_clock::now();
+ 
+-        // Wait for the GPU to publish the staged inputs for this seq (low half of the flag, cyclically)
++        // Wait for the GPU to publish the staged inputs for this seq (matching GPU atomic flag width)
+         uint32_t* drdy = data_ready + size_t(job.slot) * 16;
+-        while ((int32_t)(load_acquire_u32(drdy) - job.seq) < 0)
++#if MOE_FLAG_BITS == 64
++        const uint64_t target_seq = (uint64_t(job.seq_hi) << 32) | job.seq;
++        while (load_acquire_flag(drdy) < target_seq)
++#else
++        while ((int32_t)((uint32_t) load_acquire_flag(drdy) - job.seq) < 0)
++#endif
+         {
+             if (load_acquire_u32(quit)) goto out;
++            if (load_acquire_u32(abort_ptr)) { moe_nap_us(1000); continue; }
+             cpu_pause_();
+         }
++        if (load_acquire_u32(abort_ptr)) continue;
+ 
+         const auto hp_t1 = std::chrono::steady_clock::now();
+ 
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_handoff.h b/exllamav3/exllamav3_ext/cpu/moe_handoff.h
+index 6b82a2af..d937c729 100644
+--- a/exllamav3/exllamav3_ext/cpu/moe_handoff.h
++++ b/exllamav3/exllamav3_ext/cpu/moe_handoff.h
+@@ -128,6 +128,13 @@ void exl3_moe_split_collect_fused
+     at::Tensor final_out, int64_t h_out_ptr, const at::Tensor& dev_count, int64_t slot, int64_t ho,
+     uintptr_t done_flag, int64_t seq, uintptr_t consumed_flag, uintptr_t abort_flag
+ );
++void exl3_moe_split_discard
++(
++    uintptr_t done_flag, int64_t seq, uintptr_t consumed_flag, uintptr_t abort_flag
++);
++void exl3_moe_host_poison_unblock(uintptr_t shm_base, int64_t seq, int64_t wseq);
++void exl3_moe_set_wait_timeout_ns(int64_t timeout_ns);
++int64_t exl3_moe_get_wait_timeout_ns();
+ void exl3_moe_cpu_set_memops(bool enabled);
+ 
+ // Child worker loop: consumes jobs until quit is set. Layer indices in job descriptors refer to
+diff --git a/exllamav3/exllamav3_ext/norm.cu b/exllamav3/exllamav3_ext/norm.cu
+index 4fafa6fa..d24b4db9 100644
+--- a/exllamav3/exllamav3_ext/norm.cu
++++ b/exllamav3/exllamav3_ext/norm.cu
+@@ -918,25 +918,35 @@ static WRRead wr_make_read
+     int H,
+     int rows,
+     int dim,
++    const c10::Device& dev,
+     at::ScalarType& tw
+ )
+ {
+     WRRead rd = {};
+-    if (!alpha.has_value()) return rd;
++    if (!alpha.has_value())
++    {
++        TORCH_CHECK(!w.has_value() && !out.has_value(), "wr_site: unused read must not pass w or out");
++        return rd;
++    }
+     TORCH_CHECK(out.has_value(), "wr_site: read without an output tensor");
+     // Read weights come from host memory (precomputed at load): no device sync per launch
+     TORCH_CHECK(alpha->device().is_cpu() && alpha->scalar_type() == at::kFloat && alpha->numel() == H && alpha->is_contiguous(),
+                 "wr_site: alpha must be a contiguous float32 CPU tensor of H elements");
+     const float* ap = alpha->data_ptr<float>();
+     for (int h = 0; h < H; ++h) rd.alpha[h] = ap[h];
++    TORCH_CHECK(out->is_cuda() && out->device() == dev, "wr_site: output on wrong device");
+     TORCH_CHECK(out->is_contiguous() && out->numel() == (int64_t) rows * dim, "wr_site: bad output shape");
+     TORCH_CHECK(out->scalar_type() == (norm ? at::kHalf : at::kFloat), "wr_site: output must be half (norm) or float (raw)");
++    TORCH_CHECK(((uintptr_t) out->data_ptr() & (norm ? 7u : 15u)) == 0, "wr_site: misaligned output tensor");
+     rd.out = out->data_ptr();
+     rd.w = nullptr;
+     if (w.has_value())
+     {
++        TORCH_CHECK(norm, "wr_site: norm weight given for unnormed read");
++        TORCH_CHECK(w->is_cuda() && w->device() == dev, "wr_site: norm weight on wrong device");
+         TORCH_CHECK(w->is_contiguous() && w->numel() == dim, "wr_site: norm weight must have dim elements");
+         TORCH_CHECK(w->scalar_type() == at::kHalf || w->scalar_type() == at::kBFloat16, "wr_site: norm weight must be half or bfloat16");
++        TORCH_CHECK(((uintptr_t) w->data_ptr() & 7u) == 0, "wr_site: misaligned norm weight");
+         tw = w->scalar_type();
+         rd.w = w->data_ptr();
+     }
+@@ -969,37 +979,44 @@ void wr_site
+     bool norm1
+ )
+ {
+-    const at::cuda::OptionalCUDAGuard device_guard(x.device());
++    TORCH_CHECK(x.is_cuda(), "wr_site: x must be a CUDA/HIP tensor");
++    const c10::Device dev = x.device();
++    const at::cuda::OptionalCUDAGuard device_guard(dev);
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+ 
+     TORCH_CHECK(x.scalar_type() == at::kFloat && x.is_contiguous() && x.dim() == 3, "wr_site: x must be contiguous float32 (rows, H, dim)");
++    TORCH_CHECK(((uintptr_t) x.data_ptr() & 15u) == 0, "wr_site: x must be 16-byte aligned");
+     int rows = x.size(0);
+     int H = x.size(1);
+     int dim = x.size(2);
+-    TORCH_CHECK(H >= 1 && H <= WR_MAX_H, "wr_site: unsupported stream count");
+-    TORCH_CHECK(dim % 4 == 0 && dim / 4 <= NUM_THREADS, "wr_site: dim must be a multiple of 4, at most 4 * NUM_THREADS");
++    TORCH_CHECK(H >= 2 && H <= WR_MAX_H, "wr_site: unsupported stream count");
++    TORCH_CHECK(dim > 0 && dim % 4 == 0 && dim / 4 <= NUM_THREADS, "wr_site: dim must be positive, a multiple of 4, at most 4 * NUM_THREADS");
+     TORCH_CHECK(y.has_value() == wg.has_value(), "wr_site: y and wg go together");
+     TORCH_CHECK(!alpha1.has_value() || alpha0.has_value(), "wr_site: read 1 without read 0");
+ 
+     at::ScalarType ty = at::kFloat;
+     if (y.has_value())
+     {
++        TORCH_CHECK(y->is_cuda() && y->device() == dev, "wr_site: y on the wrong device");
+         TORCH_CHECK(y->is_contiguous() && y->numel() == (int64_t) rows * dim, "wr_site: bad pending output shape");
+         ty = y->scalar_type();
+         TORCH_CHECK(ty == at::kFloat || ty == at::kHalf, "wr_site: pending output must be float or half");
++        TORCH_CHECK(((uintptr_t) y->data_ptr() & (ty == at::kFloat ? 15u : 7u)) == 0, "wr_site: misaligned pending output y");
++        TORCH_CHECK(wg->is_cuda() && wg->device() == dev, "wr_site: wg on the wrong device");
+         TORCH_CHECK(wg->scalar_type() == at::kFloat && wg->is_contiguous() && wg->numel() == 2 * H, "wr_site: wg must be float32 (2 * H)");
+-        TORCH_CHECK(wg->device() == x.device(), "wr_site: wg on the wrong device");
+     }
+     if (y2.has_value())
+     {
+         TORCH_CHECK(y.has_value(), "wr_site: y2 without y");
++        TORCH_CHECK(y2->is_cuda() && y2->device() == dev, "wr_site: y2 on the wrong device");
+         TORCH_CHECK(y2->is_contiguous() && y2->numel() == (int64_t) rows * dim && y2->scalar_type() == ty,
+                     "wr_site: y2 must match y");
++        TORCH_CHECK(((uintptr_t) y2->data_ptr() & (ty == at::kFloat ? 15u : 7u)) == 0, "wr_site: misaligned pending output y2");
+     }
+ 
+     at::ScalarType tw0 = at::kHalf, tw1 = at::kHalf;
+-    WRRead rd0 = wr_make_read(alpha0, w0, out0, epsilon0, constant_bias0, constant_scale0, norm0, H, rows, dim, tw0);
+-    WRRead rd1 = wr_make_read(alpha1, w1, out1, epsilon1, constant_bias1, constant_scale1, norm1, H, rows, dim, tw1);
++    WRRead rd0 = wr_make_read(alpha0, w0, out0, epsilon0, constant_bias0, constant_scale0, norm0, H, rows, dim, dev, tw0);
++    WRRead rd1 = wr_make_read(alpha1, w1, out1, epsilon1, constant_bias1, constant_scale1, norm1, H, rows, dim, dev, tw1);
+     if (alpha0.has_value() && alpha1.has_value() && w0.has_value() && w1.has_value())
+         TORCH_CHECK(tw0 == tw1, "wr_site: both norm weights must have the same dtype");
+     at::ScalarType tw = (alpha1.has_value() && w1.has_value()) ? tw1 : tw0;
+@@ -1023,8 +1040,13 @@ void wr_site
+     else __(3, kHalf,  half,  kBFloat16, bfloat16)
+     else __(2, kFloat, float, kHalf,     half)
+     else __(2, kHalf,  half,  kHalf,     half)
++    else __(2, kFloat, float, kBFloat16, bfloat16)
++    else __(2, kHalf,  half,  kBFloat16, bfloat16)
+     else __(4, kFloat, float, kHalf,     half)
+     else __(4, kHalf,  half,  kHalf,     half)
++    else __(4, kFloat, float, kBFloat16, bfloat16)
++    else __(4, kHalf,  half,  kBFloat16, bfloat16)
+     else TORCH_CHECK(false, "wr_site: unsupported stream count / dtype combination");
+     #undef __
++    cuda_check(cudaPeekAtLastError());
+ }
+diff --git a/exllamav3/exllamav3_ext/rocm/compat.h b/exllamav3/exllamav3_ext/rocm/compat.h
+index fae4b739..68e8c19f 100644
+--- a/exllamav3/exllamav3_ext/rocm/compat.h
++++ b/exllamav3/exllamav3_ext/rocm/compat.h
+@@ -150,14 +150,18 @@ __host__ __device__ __forceinline__ __hip_bfloat16 __float2bfloat16_rz(const flo
+     return __hip_bfloat16(__hip_bfloat16_raw{static_cast<unsigned short>(u >> 16)});
+ }
+ 
+-// __nanosleep only paces spin-waits. s_sleep takes an immediate in units of 64 clocks, so it cannot follow a
+-// runtime duration; the shortest sleep keeps the back-off close to the CUDA one instead of overshooting it.
++// __nanosleep paces spin-waits. s_sleep takes an immediate in units of 64 clocks, so tier it by the
++// requested duration rather than ignoring it completely. Wait deadlines use globaltimer_ns(), not sleep sums.
+ // Declared for the host pass too, which parses device function bodies
+ 
+-__device__ __forceinline__ void __nanosleep(unsigned int)
++__device__ __forceinline__ void __nanosleep(unsigned int ns)
+ {
+ #if defined(__HIP_DEVICE_COMPILE__)
+-    __builtin_amdgcn_s_sleep(1);
++    if (ns >= 1024u) __builtin_amdgcn_s_sleep(16);
++    else if (ns >= 256u) __builtin_amdgcn_s_sleep(4);
++    else __builtin_amdgcn_s_sleep(1);
++#else
++    (void) ns;
+ #endif
+ }
+ 
+diff --git a/exllamav3/exllamav3_ext/routing.cu b/exllamav3/exllamav3_ext/routing.cu
+index ef73ccf1..3812c104 100644
+--- a/exllamav3/exllamav3_ext/routing.cu
++++ b/exllamav3/exllamav3_ext/routing.cu
+@@ -974,14 +974,15 @@ void routing_gemv_f32_kernel
+ }
+ 
+ 
+-// Single-row DS3 routing with one expert group (n_group == topk_group == 1, NemoChonk): the fp32 router
+-// GEMV of routing_gemv_f32_kernel and the selection of routing_ds3_group_topk_kernel in one launch. Every
+-// block projects its experts with the same fixed-order FMA chain and shuffle tree; the last block to
+-// finish (device-scope fence + arrival counter, reset by that block) runs the selection with the same
+-// activation, bias, warp top-K and normalization (with a single group the group stage keeps every
+-// expert). Bit-identical to the two launches it replaces
+-// RT rows (1..RGEMV_ROWS_MAX): the projection runs routing_gemv_rows_f32_kernel's per-row FMA chains (the
+-// single-row GEMV's for RT = 1, the same bits either way) and the last block runs one warp's selection per row
++#define RGEMV_ROWS_MAX 8
++
++#if defined(USE_ROCM)
++// Single-row / small-batch DS3 routing with one expert group (n_group == topk_group == 1, NemoChonk) on ROCm:
++// the fp32 router GEMV of routing_gemv_f32_kernel and the selection of routing_ds3_group_topk_kernel in one
++// launch. Every block projects its experts with the same fixed-order FMA chain and shuffle tree; the last
++// block to finish (explicit device/agent-scope release-acquire arrival barrier) runs the selection with the
++// same activation, bias, warp top-K and normalization. Bit-identical to the ROCm two-launch path. (Gated to
++// ROCm because CUDA's routing_gemv_rows_kernel uses 4 warps/expert with a different reduction order.)
+ template <int ACT, int RT>
+ __global__ __launch_bounds__(RGEMV_WARPS * 32)
+ void routing_ds3_fused_kernel
+@@ -1034,21 +1035,27 @@ void routing_ds3_fused_kernel
+         }
+     }
+ 
++    // Producer barrier: every wave flushes its scores writes at device/agent scope before the
++    // block syncs and thread 0 releases into the arrival counter.
+     __shared__ int s_last;
+-    __threadfence();
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+     __syncthreads();
+-    if (threadIdx.x == 0) s_last = atomicAdd(counter, 1u) == gridDim.x - 1;
++    if (threadIdx.x == 0)
++    {
++        unsigned int prev = __hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
++        s_last = (prev == gridDim.x - 1u) ? 1 : 0;
++    }
+     __syncthreads();
+     if (!s_last) return;
+-    __threadfence();
++    // Last block: every wave refreshes its per-CU cache at device/agent scope before reading scores
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+ 
+     __shared__ float sh_key[RT][MAX_NUM_EXPERTS];
+     __shared__ float sh_payload[RT][MAX_NUM_EXPERTS];
+-    const volatile float* vs = scores;
+     for (int i = 0; i < RT; ++i)
+         for (int t = threadIdx.x; t < E; t += blockDim.x)
+         {
+-            float act = routing_act<ACT>(vs[(size_t) i * E + t]);
++            float act = routing_act<ACT>(__ldcg(&scores[(size_t) i * E + t]));
+             sh_key[i][t] = bias ? act + bias[t] : act;
+             sh_payload[i][t] = act;
+         }
+@@ -1066,8 +1073,11 @@ void routing_ds3_fused_kernel
+             topk_weights[(size_t) warp * K + lane] = __float2half_rn(o * scaling_factor / sum);
+         }
+     }
+-    if (threadIdx.x == 0) atomicExch(counter, 0u);
++    __syncthreads();
++    if (threadIdx.x == 0)
++        __hip_atomic_store(counter, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+ }
++#endif
+ 
+ 
+ // Multi-row fp32 router projection: scores (R, E) = x (R, k) @ gate_t (E, k)^T. Every (row, expert)
+@@ -1156,7 +1166,6 @@ void routing_gemm_f32_kernel
+ // R <= RGEMV_ROWS_MAX rows at once, so every (row, expert) sum is the GEMV's per-lane FMA chain and shuffle
+ // tree, bit-identical to routing_gemv_f32_kernel and routing_gemm_f32_kernel. routing_gemm_f32_kernel's
+ // 16-expert warps leave a 256-expert router at 16 blocks; this one launches E / RGEMV_WARPS
+-#define RGEMV_ROWS_MAX 8
+ 
+ template <int RT>
+ __global__ __launch_bounds__(RGEMV_WARPS * 32)
+@@ -1397,8 +1406,17 @@ void routing_ds3_bsz1_fused
+     at::Tensor counter
+ )
+ {
+-    const at::cuda::OptionalCUDAGuard device_guard(scores.device());
++    TORCH_CHECK(scores.is_cuda(), "routing_ds3_bsz1_fused: scores must be on CUDA/HIP");
++    const c10::Device dev = scores.device();
++    const at::cuda::OptionalCUDAGuard device_guard(dev);
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    TORCH_CHECK(hidden.is_cuda() && hidden.device() == dev &&
++                gate_t.is_cuda() && gate_t.device() == dev &&
++                topk_indices.is_cuda() && topk_indices.device() == dev &&
++                topk_weights.is_cuda() && topk_weights.device() == dev &&
++                counter.is_cuda() && counter.device() == dev &&
++                (!bias.has_value() || (bias->is_cuda() && bias->device() == dev)),
++                "routing_ds3_bsz1_fused: all tensors must be on the same GPU device");
+     TORCH_CHECK_DTYPE(hidden, kHalf);
+     TORCH_CHECK_DTYPE(gate_t, kHalf);
+     TORCH_CHECK_DTYPE(scores, kFloat);
+@@ -1409,19 +1427,29 @@ void routing_ds3_bsz1_fused
+     TORCH_CHECK(gate_t.dim() == 2, "routing_ds3_bsz1_fused: gate_t must be (E, k)");
+     int E = (int) gate_t.size(0);
+     int k = (int) gate_t.size(1);
+-    int R = k ? (int) (hidden.numel() / k) : 0;
+-    TORCH_CHECK(R >= 1 && R <= RGEMV_ROWS_MAX && hidden.numel() == (int64_t) R * k && scores.numel() == (int64_t) R * E,
++    TORCH_CHECK(E > 0 && k > 0, "routing_ds3_bsz1_fused: E and k must be > 0");
++    int64_t R64 = hidden.numel() / k;
++    TORCH_CHECK(R64 >= 1 && R64 <= RGEMV_ROWS_MAX && hidden.numel() == R64 * k && scores.numel() == R64 * E,
+                 "routing_ds3_bsz1_fused: shape mismatch (1..8 rows)");
++    int R = (int) R64;
+     int K = (int) (topk_indices.numel() / R);
+     TORCH_CHECK(topk_indices.numel() == (int64_t) R * K && topk_weights.numel() == (int64_t) R * K &&
+                 K > 0 && K <= MAX_K && K <= E, "routing_ds3_bsz1_fused: bad K");
+     TORCH_CHECK(E <= MAX_NUM_EXPERTS, "routing_ds3_bsz1_fused: too many experts");
+-    TORCH_CHECK(!bias.has_value() || bias.value().numel() == E, "routing_ds3_bsz1_fused: bias size");
++    TORCH_CHECK(!bias.has_value() || (bias->is_contiguous() && bias->numel() == E),
++                "routing_ds3_bsz1_fused: bias must be contiguous with E elements");
++    TORCH_CHECK(counter.is_contiguous() && counter.numel() >= 1,
++                "routing_ds3_bsz1_fused: counter must be contiguous with at least 1 element");
+     TORCH_CHECK(hidden.is_contiguous() && gate_t.is_contiguous() && scores.is_contiguous() &&
+                 topk_indices.is_contiguous() && topk_weights.is_contiguous(),
+                 "routing_ds3_bsz1_fused: tensors must be contiguous");
+-    TORCH_CHECK(!(k & 1) && !(((uintptr_t) hidden.data_ptr() | (uintptr_t) gate_t.data_ptr()) & 3),
+-                "routing_ds3_bsz1_fused: k must be even and inputs 4-byte aligned");
++    TORCH_CHECK(!(k & 1) &&
++                !(((uintptr_t) hidden.data_ptr() | (uintptr_t) gate_t.data_ptr() |
++                   (uintptr_t) scores.data_ptr() | (uintptr_t) counter.data_ptr()) & 3u),
++                "routing_ds3_bsz1_fused: k must be even and buffers 4-byte aligned");
++    TORCH_CHECK(act_fn == ROUTING_ACT_SIGMOID || act_fn == ROUTING_ACT_SQRTSP,
++                "routing_ds3_bsz1_fused: unsupported act_fn");
++#if defined(USE_ROCM)
+     decltype(&routing_ds3_fused_kernel<ROUTING_ACT_SIGMOID, 1>) kernel = nullptr;
+     #define __(_R) case _R: kernel = act_fn == ROUTING_ACT_SQRTSP ? routing_ds3_fused_kernel<ROUTING_ACT_SQRTSP, _R> \
+                                                             : routing_ds3_fused_kernel<ROUTING_ACT_SIGMOID, _R>; break;
+@@ -1440,6 +1468,15 @@ void routing_ds3_bsz1_fused
+         (unsigned int*) counter.data_ptr()
+     );
+     cuda_check(cudaPeekAtLastError());
++#else
++    // CUDA baseline uses 4 warps/expert (routing_gemv_rows_kernel), so delegate to the two-launch
++    // path to preserve bit-identity with CUDA's routing_gemv_f32 + routing_ds3_group.
++    at::Tensor scores_2d = scores.view({R, E});
++    at::Tensor idx_2d = topk_indices.view({R, K});
++    at::Tensor w_2d = topk_weights.view({R, K});
++    routing_proj_f32(hidden, gate_t, scores_2d, stream);
++    routing_ds3_group(scores_2d, bias, idx_2d, w_2d, scaling_factor, act_fn, 1, 1);
++#endif
+ }
+ 
+ 
+@@ -1702,26 +1739,33 @@ void moe_split_map
+ // dynamic-placement duties of moe_split_map)
+ // Flag-kernel mode of the CPU split handoff (ROCm, where the stream memops are off): the flag wait and
+ // write that otherwise run as their own one-thread kernels around the issue and collect launches fold into
+-// them. Same system-scope acquire / release as moe_flag_wait_kernel / moe_flag_write_kernel; a block-wide
+-// barrier after every thread's system fence stands in for the kernel boundary that used to order the slot
+-// traffic against the flag
+-#define MOE_SPLIT_WAIT_TIMEOUT_NS 30000000000ull
+-
+-__device__ __forceinline__ void moe_split_flag_wait(const uint64_t* flag, uint64_t value, uint32_t* abort_flag)
++// them. Uses globaltimer_ns() for a real elapsed-time deadline and returns false on abort or timeout so
++// the block uniformly bails out without reading/overwriting slot payloads or publishing flags.
++__device__ __forceinline__ bool moe_split_flag_wait
++(
++    const uint64_t* flag,
++    uint64_t value,
++    uint32_t* abort_flag,
++    uint64_t timeout_ns
++)
+ {
+-    uint64_t sleep = 64;
+-    uint64_t waited = 0;
++    if (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0) return false;
++    if (ldg_acquire_sys_u64(flag) >= value)
++        return !(abort_flag && ldg_acquire_sys_u32(abort_flag) != 0);
++    const uint64_t t0 = globaltimer_ns();
++    uint32_t sleep = 64;
+     while (true)
+     {
+-        if (ldg_acquire_sys_u64(flag) >= value) return;
+-        __nanosleep(sleep);
+-        waited += sleep;
+-        if (sleep < 2048) sleep <<= 1;
+-        if (waited > MOE_SPLIT_WAIT_TIMEOUT_NS)
++        if (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0) return false;
++        if (ldg_acquire_sys_u64(flag) >= value)
++            return !(abort_flag && ldg_acquire_sys_u32(abort_flag) != 0);
++        if (globaltimer_ns() - t0 > timeout_ns)
+         {
+-            stg_release_sys_u32(abort_flag, 1);
+-            return;
++            if (abort_flag) stg_release_sys_u32(abort_flag, 1);
++            return false;
+         }
++        __nanosleep(sleep);
++        if (sleep < 2048) sleep <<= 1;
+     }
+ }
+ 
+@@ -1755,19 +1799,26 @@ __global__ void moe_split_issue_kernel
+     const uint64_t prev_seq,
+     uint64_t* ready_flag,
+     const uint64_t seq,
+-    uint32_t* abort_flag
++    uint32_t* abort_flag,
++    const uint64_t timeout_ns
+ )
+ {
+     __shared__ int s_any;
++    __shared__ int s_ok;
+     const int t = threadIdx.x;
+-    // The slot's previous tenant must be collected before its staging is overwritten
+-    if (consumed_flag && prev_seq)
++    // The slot's previous tenant must be collected before its staging is overwritten.
++    // On abort or timeout, bail out uniformly without touching staging or publishing ready_flag.
++    if (t == 0)
+     {
+-        if (t == 0) moe_split_flag_wait(consumed_flag, prev_seq, abort_flag);
+-        __syncthreads();
++        int ok = 1;
++        if (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0) ok = 0;
++        if (ok && consumed_flag && prev_seq)
++            ok = moe_split_flag_wait(consumed_flag, prev_seq, abort_flag, timeout_ns) ? 1 : 0;
++        s_ok = ok;
++        s_any = 0;
+     }
+-    if (t == 0) s_any = 0;
+     __syncthreads();
++    if (!s_ok) return;
+ 
+     int any = 0;
+     for (int i = t; i < n; i += blockDim.x)
+@@ -1797,9 +1848,9 @@ __global__ void moe_split_issue_kernel
+         h_w[i] = w[i];
+ 
+     // Activations, zero-padded to the quantized input width. Vectorized when both widths
+-    // are 8-half aligned (they are for every real model dim); PCIe write-combining wants
++    // are 8-half aligned and pointers 16-byte aligned; PCIe write-combining wants
+     // the widest coalesced stores it can get
+-    if ((h_ & 7) == 0 && (hi & 7) == 0)
++    if ((h_ & 7) == 0 && (hi & 7) == 0 && (((uintptr_t) y | (uintptr_t) h_x) & 15u) == 0)
+     {
+         const int h8 = h_ >> 3, hi8 = hi >> 3;
+         const int4* y4 = reinterpret_cast<const int4*>(y);
+@@ -1845,21 +1896,31 @@ void moe_split_issue_flags
+     int64_t prev_seq,
+     uintptr_t ready_flag,
+     int64_t seq,
+-    uintptr_t abort_flag
++    uintptr_t abort_flag,
++    uint64_t timeout_ns
+ )
+ {
+-    const at::cuda::OptionalCUDAGuard device_guard(sel.device());
++    TORCH_CHECK(sel.is_cuda(), "moe_split_issue: sel must be on CUDA/HIP");
++    const c10::Device dev = sel.device();
++    const at::cuda::OptionalCUDAGuard device_guard(dev);
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    TORCH_CHECK(y.is_cuda() && y.device() == dev &&
++                w.is_cuda() && w.device() == dev &&
++                dev_count.is_cuda() && dev_count.device() == dev &&
++                (!map.has_value() || (map->is_cuda() && map->device() == dev && map->is_contiguous())) &&
++                (!hist.has_value() || (hist->is_cuda() && hist->device() == dev && hist->is_contiguous())),
++                "moe_split_issue: all tensors must be contiguous and on the same GPU device");
+     TORCH_CHECK_DTYPE(sel, kLong);
+     TORCH_CHECK_DTYPE(y, kHalf);
+     TORCH_CHECK_DTYPE(w, kHalf);
+     TORCH_CHECK_DTYPE(dev_count, kInt);
+-    TORCH_CHECK(y.is_contiguous() && w.is_contiguous() && sel.is_contiguous(),
++    TORCH_CHECK(y.is_contiguous() && w.is_contiguous() && sel.is_contiguous() && dev_count.is_contiguous(),
+                 "moe_split_issue: inputs must be contiguous");
+     TORCH_CHECK(map.has_value() == hist.has_value(), "moe_split_issue: map requires hist");
+     TORCH_CHECK_DTYPE_OPT(map, kLong);
+     TORCH_CHECK_DTYPE_OPT(hist, kFloat);
+     TORCH_CHECK_DIM(y, 2);
++    TORCH_CHECK(slot_idx >= 0 && slot_idx < dev_count.numel(), "moe_split_issue: slot_idx out of range");
+     int n = (int) sel.numel();
+     int rows = (int) y.size(0);
+     int h_ = (int) y.size(1);
+@@ -1879,7 +1940,8 @@ void moe_split_issue_flags
+         n, rows, h_, (int) hi, (int) first_cpu, (int) slot_idx,
+         consumed_flag ? reinterpret_cast<uint64_t*>(consumed_flag) : nullptr, (uint64_t) prev_seq,
+         ready_flag ? reinterpret_cast<uint64_t*>(ready_flag) : nullptr, (uint64_t) seq,
+-        reinterpret_cast<uint32_t*>(abort_flag)
++        reinterpret_cast<uint32_t*>(abort_flag),
++        timeout_ns
+     );
+     cuda_check(cudaPeekAtLastError());
+ }
+@@ -1901,7 +1963,7 @@ void moe_split_issue
+ )
+ {
+     moe_split_issue_flags(sel, map, hist, y, w, h_sel_ptr, h_x_ptr, h_w_ptr, dev_count, slot_idx, hi, first_cpu,
+-                          0, 0, 0, 0, 0);
++                          0, 0, 0, 0, 0, 30000000000ull);
+ }
+ 
+ // Fused collect for the split path: fold the worker's partial into the routed sum straight
+@@ -1916,10 +1978,15 @@ __global__ void moe_split_collect_add_vec4_kernel
+     const int total4,                    // rows * (h_ / 4)
+     const int h4,
+     const int ho4,
+-    const int slot_idx
++    const int slot_idx,
++    const uint32_t* abort_flag
+ )
+ {
+-    if (dev_count[slot_idx] == 0) return;
++    __shared__ int s_skip;
++    if (threadIdx.x == 0)
++        s_skip = (dev_count[slot_idx] == 0) || (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0);
++    __syncthreads();
++    if (s_skip) return;
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= total4) return;
+     const int row = i / h4;
+@@ -1947,10 +2014,15 @@ __global__ void moe_split_collect_add_kernel
+     const int total,                     // rows * h_
+     const int h_,
+     const int ho,
+-    const int slot_idx
++    const int slot_idx,
++    const uint32_t* abort_flag
+ )
+ {
+-    if (dev_count[slot_idx] == 0) return;
++    __shared__ int s_skip;
++    if (threadIdx.x == 0)
++        s_skip = (dev_count[slot_idx] == 0) || (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0);
++    __syncthreads();
++    if (s_skip) return;
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= total) return;
+     const int row = i / h_;
+@@ -1960,7 +2032,8 @@ __global__ void moe_split_collect_add_kernel
+ }
+ 
+ // Flag-kernel mode collect (see moe_split_flag_wait): one block waits for the worker's done flag, folds the
+-// partial in (or skips the readback for an empty job) and publishes the slot as consumed
++// partial in (or skips the readback for an empty job) and publishes the slot as consumed. On abort or
++// timeout, bails out uniformly without touching final_out or publishing consumed_flag.
+ __global__ void moe_split_collect_add_flags_kernel
+ (
+     float* __restrict__ final_out,       // (rows, h_) device, contiguous
+@@ -1974,11 +2047,21 @@ __global__ void moe_split_collect_add_flags_kernel
+     const uint64_t seq,
+     uint64_t* consumed_flag,
+     uint32_t* abort_flag,
++    const uint64_t timeout_ns,
+     const bool vec4
+ )
+ {
+-    if (threadIdx.x == 0) moe_split_flag_wait(done_flag, seq, abort_flag);
++    __shared__ int s_ok;
++    if (threadIdx.x == 0)
++    {
++        int ok = 1;
++        if (abort_flag && ldg_acquire_sys_u32(abort_flag) != 0) ok = 0;
++        if (ok && done_flag)
++            ok = moe_split_flag_wait(done_flag, seq, abort_flag, timeout_ns) ? 1 : 0;
++        s_ok = ok;
++    }
+     __syncthreads();
++    if (!s_ok) return;
+     if (dev_count[slot_idx] != 0)
+     {
+         if (vec4)
+@@ -2024,14 +2107,20 @@ void moe_split_collect_add_flags
+     uintptr_t done_flag,
+     int64_t seq,
+     uintptr_t consumed_flag,
+-    uintptr_t abort_flag
++    uintptr_t abort_flag,
++    uint64_t timeout_ns
+ )
+ {
++    TORCH_CHECK(final_out.is_cuda() && dev_count.is_cuda() && final_out.device() == dev_count.device(),
++                "moe_split_collect_add_flags: tensors must be on the same GPU device");
+     const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+     TORCH_CHECK_DTYPE(final_out, kFloat);
+     TORCH_CHECK_DTYPE(dev_count, kInt);
+-    TORCH_CHECK(final_out.is_contiguous(), "moe_split_collect_add_flags: output must be contiguous");
++    TORCH_CHECK(final_out.is_contiguous() && dev_count.is_contiguous(),
++                "moe_split_collect_add_flags: tensors must be contiguous");
++    TORCH_CHECK(final_out.dim() == 2, "moe_split_collect_add_flags: final_out must be 2D");
++    TORCH_CHECK(slot_idx >= 0 && slot_idx < dev_count.numel(), "moe_split_collect_add_flags: slot_idx out of range");
+     int rows = (int) final_out.size(0);
+     int h_ = (int) final_out.size(1);
+     void* out_p = final_out.data_ptr();
+@@ -2048,6 +2137,7 @@ void moe_split_collect_add_flags
+         rows, h_, (int) ho, (int) slot_idx,
+         reinterpret_cast<const uint64_t*>(done_flag), (uint64_t) seq,
+         reinterpret_cast<uint64_t*>(consumed_flag), reinterpret_cast<uint32_t*>(abort_flag),
++        timeout_ns,
+         vec4
+     );
+     cuda_check(cudaPeekAtLastError());
+@@ -2059,14 +2149,19 @@ void moe_split_collect_add
+     int64_t h_out_ptr,
+     const at::Tensor& dev_count,
+     const int64_t slot_idx,
+-    const int64_t ho
++    const int64_t ho,
++    uintptr_t abort_flag
+ )
+ {
++    TORCH_CHECK(final_out.is_cuda() && dev_count.is_cuda() && final_out.device() == dev_count.device(),
++                "moe_split_collect_add: tensors must be on the same GPU device");
+     const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+     TORCH_CHECK_DTYPE(final_out, kFloat);
+     TORCH_CHECK_DTYPE(dev_count, kInt);
+-    TORCH_CHECK(final_out.is_contiguous(), "moe_split_collect_add: output must be contiguous");
++    TORCH_CHECK(final_out.is_contiguous() && dev_count.is_contiguous(), "moe_split_collect_add: tensors must be contiguous");
++    TORCH_CHECK(final_out.dim() == 2, "moe_split_collect_add: final_out must be 2D");
++    TORCH_CHECK(slot_idx >= 0 && slot_idx < dev_count.numel(), "moe_split_collect_add: slot_idx out of range");
+     int rows = (int) final_out.size(0);
+     int h_ = (int) final_out.size(1);
+     int total = rows * h_;
+@@ -2074,6 +2169,7 @@ void moe_split_collect_add
+     void* out_p = final_out.data_ptr();
+     const bool can_vec4 = ((h_ & 3) == 0) && ((ho & 3) == 0) &&
+                           (((reinterpret_cast<uintptr_t>(out_p) | static_cast<uintptr_t>(h_out_ptr)) & 15u) == 0);
++    const uint32_t* abort_p = reinterpret_cast<const uint32_t*>(abort_flag);
+     if (can_vec4)
+     {
+         int total4 = total >> 2;
+@@ -2084,7 +2180,7 @@ void moe_split_collect_add
+             reinterpret_cast<float4*>(out_p),
+             reinterpret_cast<const float4*>(h_out_ptr),
+             (const int32_t*) dev_count.data_ptr(),
+-            total4, h_ >> 2, (int) (ho >> 2), (int) slot_idx
++            total4, h_ >> 2, (int) (ho >> 2), (int) slot_idx, abort_p
+         );
+     }
+     else
+@@ -2096,7 +2192,7 @@ void moe_split_collect_add
+             (float*) out_p,
+             reinterpret_cast<const float*>(h_out_ptr),
+             (const int32_t*) dev_count.data_ptr(),
+-            total, h_, (int) ho, (int) slot_idx
++            total, h_, (int) ho, (int) slot_idx, abort_p
+         );
+     }
+     cuda_check(cudaPeekAtLastError());
+diff --git a/exllamav3/exllamav3_ext/routing.cuh b/exllamav3/exllamav3_ext/routing.cuh
+index 0a886da5..d830be0a 100644
+--- a/exllamav3/exllamav3_ext/routing.cuh
++++ b/exllamav3/exllamav3_ext/routing.cuh
+@@ -88,7 +88,8 @@ void moe_split_collect_add
+     int64_t h_out_ptr,
+     const at::Tensor& dev_count,
+     const int64_t slot_idx,
+-    const int64_t ho
++    const int64_t ho,
++    uintptr_t abort_flag = 0
+ );
+ 
+ // Flag-kernel mode (C++ only, used by cpu/moe_handoff.cu): the handoff's flag wait / publish folded into
+@@ -111,7 +112,8 @@ void moe_split_issue_flags
+     int64_t prev_seq,
+     uintptr_t ready_flag,
+     int64_t seq,
+-    uintptr_t abort_flag
++    uintptr_t abort_flag,
++    uint64_t timeout_ns = 30000000000ull
+ );
+ 
+ void moe_split_collect_add_flags
+@@ -124,7 +126,8 @@ void moe_split_collect_add_flags
+     uintptr_t done_flag,
+     int64_t seq,
+     uintptr_t consumed_flag,
+-    uintptr_t abort_flag
++    uintptr_t abort_flag,
++    uint64_t timeout_ns = 30000000000ull
+ );
+ 
+ void routing_sel_norm
+diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
+index ce888dd6..9cdf4b9d 100644
+--- a/exllamav3/generator/generator.py
++++ b/exllamav3/generator/generator.py
+@@ -1924,6 +1924,9 @@ class Generator:
+             set_moe_cpu_hot(config, text = False, draft = False)
+         promote_tick(config.infer_params)
+         torch.cuda.current_stream(device).synchronize()
++        if hosts:
++            for h in hosts.values():
++                h.check_healthy()
+         if handoff_hot:
+             set_moe_cpu_hot(config, text = False, draft = True)
+ 
+diff --git a/exllamav3/model/model_ls.py b/exllamav3/model/model_ls.py
+index 4f6a921f..9ccdaa61 100644
+--- a/exllamav3/model/model_ls.py
++++ b/exllamav3/model/model_ls.py
+@@ -663,6 +663,8 @@ class Model_LSMixin(ABC):
+         hc_flush(params)
+         params.pop("_gr_export_next", None)
+         del params["prefill"]
++        for h in getattr(self.config, "moe_cpu_hosts", {}).values():
++            h.end_pass()
+         return None
+ 
+ 
+@@ -686,5 +688,7 @@ class Model_LSMixin(ABC):
+         pending = params.pop("resid_pending", None)
+         if pending is not None:
+             x += pending
++        for h in getattr(self.config, "moe_cpu_hosts", {}).values():
++            h.end_pass()
+         return x
+ 
+diff --git a/exllamav3/model/moe_cpu_host.py b/exllamav3/model/moe_cpu_host.py
+index ac6e9455..4f3bbef4 100644
+--- a/exllamav3/model/moe_cpu_host.py
++++ b/exllamav3/model/moe_cpu_host.py
+@@ -1119,6 +1119,8 @@ class MoeCpuHost:
+         self.live_layers = 0
+         self.acked = 0
+         self.started = False
++        self._poisoned = False
++        self._poison_reason = None
+         self._affinity_counted = False
+         self.shm = None
+         self.proc = None
+@@ -1567,12 +1569,42 @@ class MoeCpuHost:
+         # The worker was spawned before this and pins its own threads; keep the host off them
+         self._affinity_counted = _apply_host_affinity(self.threads, TUNING.host_cores)
+ 
++    def poison(self, reason: str):
++        """Invalidate the handoff ring until shutdown/reinit: publishes abort=1 before unblocking
++        any waiting GPU stream ops so no kernel touches slot payloads or adds stale host output."""
++        if not self._poisoned:
++            self._poisoned = True
++            self._poison_reason = reason
++        if self.shm is not None and getattr(self, "base_ptr", 0):
++            try:
++                ext.exl3_moe_host_poison_unblock(self.base_ptr, self.seq + 1, self.wseq + 1)
++            except Exception:
++                try:
++                    if self.v_abort is not None:
++                        self.v_abort[0] = 1
++                except Exception:
++                    pass
++
++    def check_healthy(self):
++        """Zero-sync host-side health check. Poisons and raises if the ring was aborted, poisoned,
++        or the worker process died."""
++        if self._poisoned:
++            raise RuntimeError(f"CPU MoE worker poisoned ({self._poison_reason or 'abort flag set'})")
++        if not self.started:
++            return
++        if self.v_abort is not None and int(self.v_abort[0]) != 0:
++            self.poison("worker timed out or GPU wait aborted")
++            raise RuntimeError("CPU MoE worker timed out (abort flag set)")
++        if self.proc is not None and not self.proc.is_alive():
++            self.poison("worker process exited unexpectedly")
++            raise RuntimeError("CPU MoE worker process died")
++
+     def _start_watchdog(self):
+         """
+         GPU-side waits go through stream memops (no timeout, unlike the fallback kernel's 30s
+-        abort), so a dead worker would otherwise hang the stream forever. Detect it host-side
+-        and unblock every pending GEQ wait by writing satisfying values into the flags, then set
+-        the abort flag so the next begin_pass raises.
++        abort), so a dead worker would otherwise hang the stream forever. Detect it host-side,
++        publish abort=1 FIRST, and then unblock every pending GEQ wait by writing satisfying values
++        into the flags so GPU kernels immediately observe abort==1 and skip touching slot payloads.
+         """
+         import threading, time
+ 
+@@ -1581,21 +1613,7 @@ class MoeCpuHost:
+                 if not self.started or self.proc is None:
+                     return
+                 if not self.proc.is_alive():
+-                    try:
+-                        u32 = self._flags_u32
+-                        seq, wseq = self.seq + 1, self.wseq + 1
+-                        done0 = MOE_SLOT_FLAGS_OFFSET + 64 * MOE_MAX_SLOTS
+-                        cons0 = MOE_SLOT_FLAGS_OFFSET + 2 * 64 * MOE_MAX_SLOTS
+-                        for s in range(MOE_MAX_SLOTS):
+-                            _write_flag(u32, done0 + s * 64, seq)
+-                            _write_flag(u32, cons0 + s * 64, seq)
+-                        fl = MOE_SLOT_FLAGS_OFFSET + 3 * 64 * MOE_MAX_SLOTS
+-                        for s in range(MOE_MAX_WSLOTS):
+-                            _write_flag(u32, fl + s * 64, wseq)                         # stage_done
+-                            _write_flag(u32, fl + 64 * MOE_MAX_WSLOTS + s * 64, wseq)   # pinned_free
+-                        self.v_abort[0] = 1
+-                    except Exception:
+-                        pass
++                    self.poison("worker process died (watchdog)")
+                     return
+                 time.sleep(0.5)
+ 
+@@ -1607,16 +1625,22 @@ class MoeCpuHost:
+             self.ensure_started()
+         if not self.started:
+             return
+-        if self.v_abort[0]:
+-            raise RuntimeError("CPU MoE worker timed out (abort flag set)")
++        self.check_healthy()
+         self.v_pass_wake[0] += 1
+ 
++    def end_pass(self):
++        """Zero-sync post-pass health check to surface worker failures/aborts before returning."""
++        if not self.started:
++            return
++        self.check_healthy()
++
+     def submit(self, layer_idx, y, selected_experts, routing_weights):
+         """
+         Enqueue the routed-expert computation for one offloaded layer onto the current CUDA
+         stream; returns the (asynchronously filled) float output tensor. Never synchronizes the
+         host with the stream.
+         """
++        self.check_healthy()
+         # Device guard: the flag kernels launch on the *current* device's current stream, which
+         # need not match the layer's device (e.g. a model loaded entirely on cuda:1)
+         with torch.cuda.device(y.device):
+@@ -1630,7 +1654,11 @@ class MoeCpuHost:
+                 ev1 = torch.cuda.Event(enable_timing = True)
+                 ev0.record()
+                 jobs, rtmp = self._issue_compute(layer_idx, y, selected_experts, routing_weights, spec, out, h)
+-                self._collect_compute(jobs, out, rtmp, h)
++                try:
++                    self._collect_compute(jobs, out, rtmp, h)
++                except Exception:
++                    self._discard_jobs(jobs, y.device)
++                    raise
+                 ev1.record()
+                 self._prof_ev.append((ev0, ev1))
+                 if len(self._prof_ev) >= 64:
+@@ -1644,31 +1672,63 @@ class MoeCpuHost:
+                     self._prof_ev = self._prof_ev[-1:]
+             else:
+                 jobs, rtmp = self._issue_compute(layer_idx, y, selected_experts, routing_weights, spec, out, h)
+-                self._collect_compute(jobs, out, rtmp, h)
++                try:
++                    self._collect_compute(jobs, out, rtmp, h)
++                except Exception:
++                    self._discard_jobs(jobs, y.device)
++                    raise
+         return out
+ 
+     def submit_issue(self, layer_idx, y, selected_experts, routing_weights):
+         """
+         Two-phase submit for the per-layer expert split: stage this layer's inputs and publish
+-        the compute job(s) nwo, defer the stream-side waits and readbacks to submit_collect so
++        the compute job(s) now, defer the stream-side waits and readbacks to submit_collect so
+         the caller can enqueue its own GPU expert work in between. That work then executes
+         concurrently with the worker instead of behind the flag wait.
+         """
++        self.check_healthy()
+         with torch.cuda.device(y.device):
+             spec = self.specs[layer_idx]
+             h = y.shape[1]
+             out = torch.empty((y.shape[0], h), dtype = torch.float, device = y.device)
+             jobs, rtmp = self._issue_compute(layer_idx, y, selected_experts, routing_weights, spec, out, h)
+-        return (jobs, rtmp, out, h, y.device)
++        return [jobs, rtmp, out, h, y.device, False]
+ 
+     def submit_collect(self, handle):
+         """Enqueue the deferred flag waits and readbacks; returns the (asynchronously
+         filled) output tensor. Never synchronizes the host."""
+-        jobs, rtmp, out, h, dev = handle
+-        with torch.cuda.device(dev):
+-            self._collect_compute(jobs, out, rtmp, h)
++        assert not handle[5], "CPU MoE copy handle already finalized"
++        jobs, rtmp, out, h, dev, _ = handle
++        self.check_healthy()
++        handle[5] = True
++        try:
++            with torch.cuda.device(dev):
++                self._collect_compute(jobs, out, rtmp, h)
++        except Exception as e:
++            self.poison(f"submit_collect failed: {e}")
++            raise
+         return out
+ 
++    def _discard_jobs(self, jobs, dev):
++        if not jobs or self._poisoned or not self.started or self.slots is None:
++            return
++        try:
++            with torch.cuda.device(dev):
++                abort = self.gpu_base_ptr + 128
++                for seq, slot_idx, _, _, _ in jobs:
++                    slot = self.slots[slot_idx]
++                    ext.exl3_moe_split_discard(slot["done"], seq, slot["consumed"], abort)
++        except Exception as e:
++            self.poison(f"discard failed on GPU context: {e}")
++
++    def submit_discard(self, handle):
++        """Terminal discard op for an uncollected copy-path handle (called on exception/unwind)."""
++        if handle is None or handle[5]:
++            return
++        handle[5] = True
++        jobs, _, _, _, dev, _ = handle
++        self._discard_jobs(jobs, dev)
++
+     def submit_issue_fused(self, layer_idx, y, selected_experts, routing_weights,
+                            split_map, split_hist, first_cpu):
+         """
+@@ -1684,6 +1744,7 @@ class MoeCpuHost:
+         back to the copy path). selected_experts must hold RAW router ids here; translation
+         (dynamic map or static tail offset) happens inside the kernel.
+         """
++        self.check_healthy()
+         rows = y.shape[0]
+         spec = self.specs[layer_idx]
+         if rows > self.cap_rows or not (y.is_contiguous() and routing_weights.is_contiguous()):
+@@ -1695,14 +1756,11 @@ class MoeCpuHost:
+             counts = self.dev_count[dev] = \
+                 torch.zeros((self.num_slots,), dtype = torch.int32, device = dev)
+         slot_idx = self.next_slot
+-        self.next_slot = (self.next_slot + 1) % self.num_slots
+-        self.seq += 1
+-        seq = self.seq
++        seq = self.seq + 1
+         slot = self.slots[slot_idx]
+-        # One extension call: the job descriptor into the shared ring, the slot's consumed wait,
+-        # the issue kernel and the data_ready flag, all on the stream of y's device. It declines
+-        # (touching nothing) only when the job ring is near overflow, which a long prefill can
+-        # reach; then throttle on the worker's progress and retry
++        # One extension call: validates inputs and stream capture BEFORE touching jobs_tail,
++        # then publishes the job descriptor, waits consumed, runs issue kernel, publishes data_ready.
++        # Only advances host slot/seq state after returning True.
+         args = (self.base_ptr, seq, layer_idx, rows, spec["topk"], slot_idx, self.slot_last_seq[slot_idx],
+                 selected_experts.view(-1), split_map, split_hist, y, routing_weights,
+                 slot["sel_dev"], slot["x_dev"], slot["w_dev"], counts, spec["hi"], first_cpu,
+@@ -1710,22 +1768,59 @@ class MoeCpuHost:
+         if not ext.exl3_moe_split_issue_fused(*args):
+             import time
+             while int(self.v_jobs_tail[0]) - int(self.v_jobs_head[0]) >= MOE_JOB_RING - 4:
+-                if self.v_abort[0] or not self.proc.is_alive():
+-                    raise RuntimeError("CPU MoE worker failed (ring stall)")
++                self.check_healthy()
+                 time.sleep(0.0002)
+-            ext.exl3_moe_split_issue_fused(*args)
++            ok = ext.exl3_moe_split_issue_fused(*args)
++            if not ok:
++                self.poison("job ring remained full after throttle")
++                raise RuntimeError("CPU MoE worker job ring overflow")
++        self.next_slot = (slot_idx + 1) % self.num_slots
++        self.seq = seq
+         self.slot_last_seq[slot_idx] = seq
+-        return (seq, slot_idx, rows, h_, spec["ho"], dev, counts)
++        return [seq, slot_idx, rows, h_, spec["ho"], dev, counts, False]
+ 
+     def submit_collect_fused(self, handle, final_2d):
+         """Fold the worker's partial into final_2d (rows, h) in place, straight from the
+         pinned slot, or, for a job the issue kernel recorded as empty, do nothing (no
+         PCIe reads). Never synchronizes the host."""
+-        seq, slot_idx, rows, h_, ho, dev, counts = handle
++        assert not handle[7], "CPU MoE fused handle already finalized"
++        seq, slot_idx, rows, h_, ho, dev, counts, _ = handle
++        self.check_healthy()
++        handle[7] = True
+         slot = self.slots[slot_idx]
+-        ext.exl3_moe_split_collect_fused(
+-            final_2d, slot["out_dev"], counts, slot_idx, ho,
+-            slot["done"], seq, slot["consumed"], self.gpu_base_ptr + 128)
++        try:
++            ext.exl3_moe_split_collect_fused(
++                final_2d, slot["out_dev"], counts, slot_idx, ho,
++                slot["done"], seq, slot["consumed"], self.gpu_base_ptr + 128)
++        except Exception as e:
++            self.poison(f"submit_collect_fused failed: {e}")
++            raise
++
++    def submit_discard_fused(self, handle):
++        """Terminal discard op for an uncollected fused handle (called on exception/unwind):
++        waits for worker done_flag then publishes consumed_flag without touching outputs. If the
++        GPU context itself failed, poisons the host ring so later calls fail fast."""
++        if handle is None or handle[7]:
++            return
++        handle[7] = True
++        if self._poisoned or not self.started or self.slots is None:
++            return
++        seq, slot_idx, _, _, _, dev, _, _ = handle
++        slot = self.slots[slot_idx]
++        try:
++            with torch.cuda.device(dev):
++                ext.exl3_moe_split_discard(slot["done"], seq, slot["consumed"], self.gpu_base_ptr + 128)
++        except Exception as e:
++            self.poison(f"submit_discard_fused failed on GPU context: {e}")
++
++    def discard_prefill(self, state):
++        """Terminal discard op for an interrupted streamed-prefill handle."""
++        if state is None or state.get("_consumed"):
++            return
++        state["_consumed"] = True
++        tail_jobs = state.get("tail_jobs")
++        if tail_jobs:
++            self._discard_jobs(tail_jobs, state["y"].device)
+ 
+     def _issue_compute(self, layer_idx, y, selected_experts, routing_weights, spec, out, h):
+         """
+@@ -1750,48 +1845,60 @@ class MoeCpuHost:
+         rtmp = torch.empty((min(self.cap_rows, rows), ho), dtype = torch.float, device = y.device) \
+             if ho != h_ else None
+         jobs = []
+-        for a in range(0, rows, self.cap_rows):
+-            if len(jobs) >= self.num_slots:
+-                self._collect_one(jobs.pop(0), out, rtmp, h)
+-            b = min(a + self.cap_rows, rows)
+-            n = b - a
+-            slot_idx = self.next_slot
+-            self.next_slot = (self.next_slot + 1) % self.num_slots
+-            self.seq += 1
+-            seq = self.seq
+-            slot = self.slots[slot_idx]
+-
+-            # Descriptor first (host-visible before the GPU can publish the data flag). Throttle
+-            # against ring overflow: a long prefill enqueues every job of the pass with no host
+-            # sync, and overwriting unconsumed descriptors corrupts the whole stream
+-            tail = int(self.v_jobs_tail[0])
+-            if tail - int(self.v_jobs_head[0]) >= MOE_JOB_RING - 4:
+-                import time
+-                while tail - int(self.v_jobs_head[0]) >= MOE_JOB_RING - 4:
+-                    if self.v_abort[0] or not self.proc.is_alive():
+-                        raise RuntimeError("CPU MoE worker failed (ring stall)")
+-                    time.sleep(0.0002)
+-            job = self.v_jobs[tail % MOE_JOB_RING]
+-            _set_job_seq(job, seq)
+-            job[1] = layer_idx
+-            job[2] = n
+-            job[3] = spec["topk"]
+-            job[4] = slot_idx
+-            job[5] = 0    # MOE_JOB_KIND_COMPUTE
+-            self.v_jobs_tail[0] = tail + 1
+-
+-            # Serialize on the previous tenant's output having been read back (consumed flag,
+-            # written by the collecting stream after its D2H), not merely computed (done flag):
+-            # with offloaded layers spread over multiple devices, the previous tenant's collect
+-            # may sit queued on a different stream than this issue
+-            if self.slot_last_seq[slot_idx]:
+-                ext.exl3_moe_flag_wait(slot["consumed"], self.slot_last_seq[slot_idx], self.gpu_base_ptr + 128)
+-            slot["x"][:n].copy_(y_pad[a:b], non_blocking = True)
+-            slot["sel"][:n].copy_(sel32[a:b], non_blocking = True)
+-            slot["w"][:n].copy_(routing_weights[a:b], non_blocking = True)
+-            ext.exl3_moe_flag_write(slot["data_ready"], seq)
+-            self.slot_last_seq[slot_idx] = seq
+-            jobs.append((seq, slot_idx, a, b, n))
++        try:
++            for a in range(0, rows, self.cap_rows):
++                if len(jobs) >= self.num_slots:
++                    self._collect_one(jobs.pop(0), out, rtmp, h)
++                self.check_healthy()
++                b = min(a + self.cap_rows, rows)
++                n = b - a
++                slot_idx = self.next_slot
++                seq = self.seq + 1
++                slot = self.slots[slot_idx]
++
++                # Reject graph capture before advancing host ring state
++                if torch.cuda.is_current_stream_capturing():
++                    raise RuntimeError("CPU MoE split handoff cannot be captured inside a CUDA/HIP graph")
++
++                # Descriptor first (host-visible before the GPU can publish the data flag). Throttle
++                # against ring overflow: a long prefill enqueues every job of the pass with no host
++                # sync, and overwriting unconsumed descriptors corrupts the whole stream
++                tail = int(self.v_jobs_tail[0])
++                if tail - int(self.v_jobs_head[0]) >= MOE_JOB_RING - 4:
++                    import time
++                    while tail - int(self.v_jobs_head[0]) >= MOE_JOB_RING - 4:
++                        self.check_healthy()
++                        time.sleep(0.0002)
++                job = self.v_jobs[tail % MOE_JOB_RING]
++                _set_job_seq(job, seq)
++                job[1] = layer_idx
++                job[2] = n
++                job[3] = spec["topk"]
++                job[4] = slot_idx
++                job[5] = 0    # MOE_JOB_KIND_COMPUTE
++                self.v_jobs_tail[0] = tail + 1
++
++                try:
++                    # Serialize on the previous tenant's output having been read back (consumed flag,
++                    # written by the collecting stream after its D2H), not merely computed (done flag):
++                    # with offloaded layers spread over multiple devices, the previous tenant's collect
++                    # may sit queued on a different stream than this issue
++                    if self.slot_last_seq[slot_idx]:
++                        ext.exl3_moe_flag_wait(slot["consumed"], self.slot_last_seq[slot_idx], self.gpu_base_ptr + 128)
++                    slot["x"][:n].copy_(y_pad[a:b], non_blocking = True)
++                    slot["sel"][:n].copy_(sel32[a:b], non_blocking = True)
++                    slot["w"][:n].copy_(routing_weights[a:b], non_blocking = True)
++                    ext.exl3_moe_flag_write(slot["data_ready"], seq)
++                except Exception as e:
++                    self.poison(f"_issue_compute failed after publishing jobs_tail: {e}")
++                    raise
++                self.next_slot = (slot_idx + 1) % self.num_slots
++                self.seq = seq
++                self.slot_last_seq[slot_idx] = seq
++                jobs.append((seq, slot_idx, a, b, n))
++        except Exception:
++            self._discard_jobs(jobs, y.device)
++            raise
+         return jobs, rtmp
+ 
+     def _collect_one(self, job, out, rtmp, h):
+@@ -2266,6 +2373,7 @@ class MoeCpuHost:
+         GPU-resident experts overlap the initial H2D latency. Call `finish_prefill(state)`
+         after GPU-resident work completes to consume all streamed batches and collect tail.
+         """
++        self.check_healthy()
+         spec = self.specs[layer_idx]
+         rows = y.shape[0]
+         if (rows < self.stream_min_rows or spec.get("expert_bytes") is None
+@@ -2455,6 +2563,9 @@ class MoeCpuHost:
+     def finish_prefill(self, state, out_ext = None):
+         """Phase 2 of overlapped streamed prefill. When `out_ext` ((rows + 1, h) fp32) is
+         provided, accumulates directly into it instead of allocating a separate output buffer."""
++        assert not state.get("_consumed"), "streamed prefill handle already finalized"
++        self.check_healthy()
++        state["_consumed"] = True
+         from ..modules.moe_batch_recon import RECON_ROWS
+         layer_idx = state["layer_idx"]
+         y = state["y"]
+@@ -2760,6 +2871,8 @@ class MoeCpuHost:
+                 pass
+             self.shm = None
+         self.started = False
++        self._poisoned = False
++        self._poison_reason = None
+         self.by_key = {}
+         # Last counted host out releases the process-wide placement: restore the mask
+         # saved at apply time so processes spawned afterwards (and a later load, which
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index d3c62e2e..49fa7e95 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -1438,9 +1438,25 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         params: dict,
+         out_dtype: torch.dtype | None = None
+     ) -> torch.Tensor:
+-
++        pending_box = [None]
+         early = params.pop("moe_early", None)
+-        assert early is None or early[0] is self, "moe_early handle consumed by the wrong module"
++        if early is not None:
++            assert early[0] is self, "moe_early handle consumed by the wrong module"
++            pending_box[0] = early[5]
++        try:
++            return self._forward_impl(x, params, out_dtype, early, pending_box)
++        finally:
++            if pending_box[0] is not None:
++                self.cpu_split_discard(pending_box[0])
++
++    def _forward_impl(
++        self,
++        x: torch.Tensor,
++        params: dict,
++        out_dtype: torch.dtype | None,
++        early,
++        pending_box: list,
++    ) -> torch.Tensor:
+ 
+         if self.alt_residual_channel:
+             y = params["residual"].view(-1, self.hidden_size)
+@@ -1598,6 +1614,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                     )
+                 if not params.get("autosplit_measure"):
+                     cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
++                    pending_box[0] = cpu_pending
+ 
+         fhs_ext = None
+         if self.cpu_offload:
+@@ -1608,6 +1625,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 )
+             final_hidden_states, cpu_pending = self.cpu_offload_issue(
+                 eshape, y, selected_experts, routing_weights, params)
++            pending_box[0] = cpu_pending
+ 
+         # Empty slice
+         elif self.intermediate_size == 0 or self.num_local_experts == 0:
+@@ -2076,6 +2094,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             final_hidden_states = self.cpu_split_combine(
+                 final_hidden_states, cpu_partial, cpu_pending, eshape
+             )
++        pending_box[0] = None
+ 
+         # Latent MoE: optional RMSNorm on the routed latent sum before projecting back to residual width
+         latent_reduced = False
+diff --git a/exllamav3/modules/block_sparse_mlp_cpu.py b/exllamav3/modules/block_sparse_mlp_cpu.py
+index 128e4def..0177638d 100644
+--- a/exllamav3/modules/block_sparse_mlp_cpu.py
++++ b/exllamav3/modules/block_sparse_mlp_cpu.py
+@@ -784,6 +784,18 @@ class BlockSparseMLP_CPU:
+         final_hidden_states, cpu_pending = self.cpu_offload_issue(shape, y, selected_experts, routing_weights, params)
+         return self.cpu_split_combine(final_hidden_states, None, cpu_pending, shape)
+ 
++    def cpu_split_discard(self, cpu_pending):
++        """Terminal discard op for an issued CPU split/offload handle when forward unwinds before
++        cpu_split_combine runs. Guarantees every issued handle runs either collect or discard."""
++        if cpu_pending is None or getattr(self, "cpu_host", None) is None:
++            return
++        if isinstance(cpu_pending, tuple) and len(cpu_pending) == 2 and cpu_pending[0] == "fused":
++            self.cpu_host.submit_discard_fused(cpu_pending[1])
++        elif isinstance(cpu_pending, tuple) and len(cpu_pending) == 2 and cpu_pending[0] == "streamed_prefill":
++            self.cpu_host.discard_prefill(cpu_pending[1])
++        else:
++            self.cpu_host.submit_discard(cpu_pending)
++
+     def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape, fhs_ext = None):
+         """Fold the CPU tail partial into the routed sum (stream-ordered: the collect
+         enqueues a flag wait ahead of the readback, so the add consumes the worker's output
+diff --git a/exllamav3/modules/block_sparse_mlp_routing.py b/exllamav3/modules/block_sparse_mlp_routing.py
+index 4a53b32f..56fb7893 100644
+--- a/exllamav3/modules/block_sparse_mlp_routing.py
++++ b/exllamav3/modules/block_sparse_mlp_routing.py
+@@ -10,6 +10,7 @@ import torch
+ import torch.nn.functional as F
+ from dataclasses import dataclass
+ from ..util.device_copy import to_device
++from ..util.backend import ROCM
+ from ..ext import exllamav3_ext as ext
+ from ..util.tensor import g_tensor_cache
+ from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
+@@ -22,9 +23,10 @@ ROUTING_CACHE_ROWS = 128
+ _routing_f32_fast_enable = os.environ.get("EXL3_ROUTING_FAST", "1") != "0"
+ _ROUTING_F32_FAST_MIN_R = 64
+ 
+-# Single-group DS3 routers (n_group == topk_group == 1, NemoChonk) route a single row in one launch
+-# (ext.routing_ds3_bsz1_fused: projection + selection, bit-identical to the pair); 0 keeps two launches
+-_ds3_bsz1_fused = os.environ.get("EXL3_ROUTING_FUSED", "1") != "0" and hasattr(ext, "routing_ds3_bsz1_fused")
++# Single-group DS3 routers (n_group == topk_group == 1, NemoChonk) on ROCm route 1..8 rows in one launch
++# (ext.routing_ds3_bsz1_fused: projection + selection, bit-identical to the ROCm pair); 0 keeps two launches.
++# Gated to ROCm: CUDA's baseline routing_gemv_rows_kernel uses 4 warps/expert with a different reduction order.
++_ds3_bsz1_fused = ROCM and os.environ.get("EXL3_ROUTING_FUSED", "1") != "0" and hasattr(ext, "routing_ds3_bsz1_fused")
+ _DS3_FUSED_MAX_ROWS = 8   # rows one fused launch routes (one selection warp per row)
+ # Grouped DS3 routers project decode/MTP-class row counts (<= _ROUTING_F32_FAST_MIN_R) with the fixed-order fp32
+ # kernel (the same bits per row as the single-row GEMV) instead of an fp32 matmul; 0 keeps the matmul
+@@ -101,10 +103,28 @@ class RoutingCFG:
+     gate_tensor_f32: torch.Tensor | None = None       # grouped DS3 router: fp32 gate for multi-row logits, lazy
+     e_score_bias_f32: torch.Tensor | None = None      # grouped DS3 router: fp32 selection bias, lazy
+     router_logits_f32_bsz1: torch.Tensor | None = None   # grouped DS3 router: single-row fp32 logits, lazy
+-    route_counter: torch.Tensor | None = None   # single-group DS3 router: fused bsz-1 launch arrival counter, lazy
++    route_counter: torch.Tensor | None = None   # single-group DS3 router: default-stream arrival counter, lazy
++    route_counters: dict | None = None          # single-group DS3 router: per-stream arrival counters, lazy
+     logits_dtype: torch.dtype = torch.half   # std routers: float = fp32 projection, top-k on unrounded logits
+ 
+ 
++def _route_counter(cfg: RoutingCFG, device: torch.device) -> torch.Tensor:
++    """Per-stream zero-initialized arrival counter for routing_ds3_bsz1_fused so concurrent
++    CUDA/HIP streams never collide on the same counter."""
++    sid = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" and not torch.cuda.is_current_stream_capturing() else 0
++    if sid == 0:
++        if cfg.route_counter is None or cfg.route_counter.device != device:
++            cfg.route_counter = torch.zeros((1,), dtype = torch.int32, device = device)
++        return cfg.route_counter
++    if cfg.route_counters is None:
++        cfg.route_counters = {}
++    key = (device, sid)
++    c = cfg.route_counters.get(key)
++    if c is None:
++        c = cfg.route_counters[key] = torch.zeros((1,), dtype = torch.int32, device = device)
++    return c
++
++
+ def _gate_t(cfg):
+     """Transposed (E, K) half gate for the single-row GEMV, plus the int8 hi/lo slices and row
+     scales for the deterministic multi-row projection (ext.routing_gemm_det), both built lazily
+@@ -232,18 +252,22 @@ def routing_ds3(bsz, cfg, y, params):
+         cfg.e_score_bias_f32 = cfg.e_score_correction_bias.float().contiguous()
+     if bsz == 1:
+         _gate_t(cfg)
+-        if cfg.router_logits_f32_bsz1 is None:
+-            cfg.router_logits_f32_bsz1 = torch.empty((1, E), dtype = torch.float, device = y.device)
+-        logits = cfg.router_logits_f32_bsz1
+-        selected_experts, routing_weights = cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
++        dev = y.device
++        sid = torch.cuda.current_stream(dev).cuda_stream if dev.type == "cuda" and not torch.cuda.is_current_stream_capturing() else 0
++        if sid == 0:
++            if cfg.router_logits_f32_bsz1 is None:
++                cfg.router_logits_f32_bsz1 = torch.empty((1, E), dtype = torch.float, device = dev)
++            logits = cfg.router_logits_f32_bsz1
++            selected_experts, routing_weights = cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
++        else:
++            _, selected_experts, routing_weights = _routing_buffers(cfg, 1, dev)
++            logits = g_tensor_cache.get_bucketed(dev, E, torch.float, "moe_route_logits_f32").view(1, E)
+         if _ds3_bsz1_fused and cfg.n_group == 1 and cfg.topk_group == 1 and y.dtype == torch.half:
+-            if cfg.route_counter is None:
+-                cfg.route_counter = torch.zeros((1,), dtype = torch.int32, device = y.device)
+             y1 = y.view(-1)
+             ext.routing_ds3_bsz1_fused(
+                 y1 if y1.is_contiguous() else y1.contiguous(), cfg.gate_tensor_t, logits.view(-1),
+                 cfg.e_score_bias_f32, selected_experts, routing_weights,
+-                cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.route_counter,
++                cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, _route_counter(cfg, dev),
+             )
+             return selected_experts, routing_weights
+         ext.routing_gemv_f32(y.view(-1), cfg.gate_tensor_t, logits.view(-1))
+@@ -257,11 +281,9 @@ def routing_ds3(bsz, cfg, y, params):
+         y2 = y2 if y2.is_contiguous() else y2.contiguous()
+         if _ds3_bsz1_fused and bsz <= _DS3_FUSED_MAX_ROWS and cfg.n_group == 1 and cfg.topk_group == 1:
+             # Verify windows / small batches: projection + selection in one launch (see the bsz-1 path)
+-            if cfg.route_counter is None:
+-                cfg.route_counter = torch.zeros((1,), dtype = torch.int32, device = y.device)
+             ext.routing_ds3_bsz1_fused(
+                 y2, cfg.gate_tensor_t, logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
+-                cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.route_counter,
++                cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, _route_counter(cfg, y.device),
+             )
+             return selected_experts, routing_weights
+         ext.routing_gemv_f32(y2, cfg.gate_tensor_t, logits)
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index 2593b80f..e31f469a 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -41,6 +41,14 @@ _wr_fused = os.environ.get("EXL3_WR_FUSED", "1") != "0" and hasattr(ext, "wr_sit
+ # y2 an optional second sublayer output summed into y (a MoE block's shared-expert sum)
+ _WR_PENDING = "wide_residual"
+ 
++
++def _is_wr_pending(p) -> bool:
++    return (
++        isinstance(p, tuple) and len(p) == 5 and
++        isinstance(p[4], tuple) and len(p[4]) >= 1 and p[4][0] == _WR_PENDING
++    )
++
++
+ _hc_mismatch_warned = False
+ 
+ 
+@@ -64,10 +72,10 @@ def _warn_hc_pending_mismatch(pend, streams: torch.Tensor):
+ 
+ 
+ def hc_flush(params: dict):
+-    """Run a deferred HyperConnection/GatedResidual apply_ (held in params["hc_pending"]) before
+-    anything other than the next site's mix reads its streams"""
++    """Run a deferred HyperConnection/GatedResidual/WideResidual apply_ (held in params["hc_pending"])
++    before anything other than the next site's mix reads its streams"""
+     p = params.pop("hc_pending", None)
+-    if p is not None and len(p) == 5 and p[4][0] == _WR_PENDING:
++    if p is not None and _is_wr_pending(p):
+         x, y, _, _, (_, wg, y2) = p
+         b, s, H, D = x.shape
+         ext.wr_site(x.view(b * s, H, D), y.view(b * s, D), y2.view(b * s, D) if y2 is not None else None, wg,
+@@ -283,8 +291,9 @@ class HyperConnection(Module):
+             post, comb, y = self._mix_identity(streams)
+             return post, comb, y, False
+         pend = params.get("hc_pending")
+-        if pend is not None and pend[0] is not streams:
+-            _warn_hc_pending_mismatch(pend, streams)
++        if pend is not None and (_is_wr_pending(pend) or pend[0] is not streams):
++            if not _is_wr_pending(pend):
++                _warn_hc_pending_mismatch(pend, streams)
+             hc_flush(params)
+             pend = None
+         if _hc_fold and hc in (2, 4) and b * s <= _HC_FOLD_MAX_R and streams.dtype == torch.float and D % 4 == 0 \
+@@ -768,6 +777,9 @@ class GatedResidual(Module):
+         xw = self._weighted_copy(s3, params)
+ 
+         pend = params.get("hc_pending") if params is not None else None
++        if pend is not None and _is_wr_pending(pend):
++            hc_flush(params)
++            pend = None
+         if R > self.FUSED_MAX_R and self._use_fast_mix(params):
+             from .gated_residual_triton import gr_mix_triton
+             y_prev = post_prev = None
+@@ -823,7 +835,8 @@ class GatedResidual(Module):
+                     hc_flush(params)
+             M = self.proj_m + 1
+             if cached:
+-                ws_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, Dh, M, self.use_combine, dev)
++                sid = torch.cuda.current_stream(dev).cuda_stream if dev.type == "cuda" and not torch.cuda.is_current_stream_capturing() else 0
++                ws_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, Dh, M, self.use_combine, dev, sid)
+                 wc = self._ws_cache
+                 if wc is not None and wc[0] == ws_key:
+                     dots, post0, post1, mixed = wc[1]
+@@ -1266,38 +1279,57 @@ class WideResidual(Module):
+         return (
+             _wr_fused and streams.dim() == 4 and streams.dtype == torch.float and streams.is_contiguous() and
+             streams.shape[2] == self.hc_mult and 2 <= self.hc_mult <= 4 and
+-            streams.shape[3] % 4 == 0 and streams.shape[3] <= 4096 and streams.device.type == "cuda"
++            streams.shape[3] > 0 and streams.shape[3] % 4 == 0 and streams.shape[3] <= 4096 and
++            streams.device.type == "cuda" and (streams.data_ptr() & 15) == 0
+         )
+ 
+     def can_defer_y2(self, streams: torch.Tensor) -> bool:
+         """apply_ can take the sublayer output in two parts (y, y2) and fold their sum into the deferred write"""
+-        return self.use_write and self._wg is not None and self._fused_ok(streams)
++        return (
++            self.use_write and self._wg is not None and self._fused_ok(streams) and
++            self._wg.device == streams.device
++        )
+ 
+     @staticmethod
+-    def _norm_args(norm, params: dict, D: int):
++    def _norm_args(norm, params: dict, D: int, dev: torch.device):
+         """(weight, eps, constant_bias, constant_scale) when the RMSNorm can run inside wr_site, else None"""
+         if not (
+             isinstance(norm, RMSNorm) and not norm.span_heads and norm.groups == 1 and
+             not norm.skip_mm_embeddings and norm.key not in params.get("export_state_norm_keys", ()) and
+-            (norm.weight is None or (norm.weight.numel() == D and norm.weight.dtype in (torch.half, torch.bfloat16) and
+-                                     norm.weight.is_contiguous()))
++            (norm.weight is None or (norm.weight.device == dev and norm.weight.numel() == D and
++                                     norm.weight.dtype in (torch.half, torch.bfloat16) and
++                                     norm.weight.is_contiguous() and (norm.weight.data_ptr() & 7) == 0))
+         ):
+             return None
+         return norm.weight, norm.rms_norm_eps, norm.constant_bias, norm.constant_scale
+ 
+     @staticmethod
+-    def _take_pending(params: dict, streams: torch.Tensor):
+-        """The deferred write a fused read can fold in: (y, wg, y2) when params["hc_pending"] is a WideResidual
+-        write to these very streams, else flushes whatever is pending and returns (None, None, None)"""
++    def _peek_pending(params: dict, streams: torch.Tensor):
++        """Inspect params["hc_pending"] without popping it: returns (matched, y, wg, y2).
++        If an incompatible pending write exists, flushes it first so the read sees completed streams."""
+         pend = params.get("hc_pending")
+         if pend is None:
+-            return None, None, None
+-        if len(pend) == 5 and pend[4][0] == _WR_PENDING and pend[0].data_ptr() == streams.data_ptr() \
+-                and pend[0].shape == streams.shape:
+-            params.pop("hc_pending")
+-            return pend[1], pend[4][1], pend[4][2]
++            return False, None, None, None
++        if (
++            _is_wr_pending(pend) and pend[0].data_ptr() == streams.data_ptr() and
++            pend[0].shape == streams.shape and pend[0].device == streams.device
++        ):
++            _, y, _, _, (_, wg, y2) = pend
++            align = 15 if y.dtype == torch.float else 7
++            if (
++                wg.device == streams.device and y.device == streams.device and (y.data_ptr() & align) == 0 and
++                (y2 is None or (y2.device == streams.device and (y2.data_ptr() & align) == 0))
++            ):
++                return True, y, wg, y2
+         hc_flush(params)
+-        return None, None, None
++        return False, None, None, None
++
++    @override
++    def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
++        # Flush a deferred residual write before moving streams across devices
++        if "hc_pending" in params and x.device != self.device:
++            hc_flush(params)
++        return super().prepare_for_device(x, params)
+ 
+     def fused_read(self, streams: torch.Tensor, params: dict, norm = None, second = None):
+         """
+@@ -1309,23 +1341,29 @@ class WideResidual(Module):
+         if not self._fused_ok(streams):
+             return None
+         b, s, H, D = streams.shape
++        dev = streams.device
+         reads = [(self, norm)] + ([second] if second is not None else [])
+         args = []
++        w_dtypes = set()
+         for hc, nm in reads:
+             if not isinstance(hc, WideResidual) or hc.hc_mult != H or hc._alpha_host is None:
+                 return None
+             na = None
+             if nm is not None:
+-                na = self._norm_args(nm, params, D)
++                na = self._norm_args(nm, params, D, dev)
+                 if na is None:
+                     return None
++                if na[0] is not None:
++                    w_dtypes.add(na[0].dtype)
+             args.append((hc, na))
+-        y, wg, y2 = self._take_pending(params, streams)
++        if len(w_dtypes) > 1:
++            return None
++        matched_pend, y, wg, y2 = self._peek_pending(params, streams)
+         outs = []
+         call = [streams.view(b * s, H, D), y.view(b * s, D) if y is not None else None,
+                 y2.view(b * s, D) if y2 is not None else None, wg]
+         for hc, na in args:
+-            out = torch.empty((b, s, D), dtype = torch.half if na is not None else torch.float, device = streams.device)
++            out = torch.empty((b, s, D), dtype = torch.half if na is not None else torch.float, device = dev)
+             outs.append(out)
+             if na is not None:
+                 call += [hc._alpha_host, na[0], out.view(b * s, D), na[1], na[2], na[3], True]
+@@ -1334,6 +1372,8 @@ class WideResidual(Module):
+         if len(args) == 1:
+             call += [None, None, None, 0.0, 0.0, 1.0, False]
+         ext.wr_site(*call)
++        if matched_pend:
++            params.pop("hc_pending", None)
+         return tuple(outs) if second is not None else outs[0]
+ 
+     @override
+@@ -1412,8 +1452,11 @@ class WideResidual(Module):
+         if (
+             post is self._w and comb is self._gamma and self._wg is not None and
+             "quant_preserve" not in params and "capture" not in params and self._fused_ok(x) and
++            self._wg.device == x.device and y.device == x.device and
+             y.dtype in (torch.float, torch.half) and y.is_contiguous() and y.numel() * self.hc_mult == x.numel() and
+-            (y2 is None or (y2.dtype == y.dtype and y2.is_contiguous() and y2.shape == y.shape))
++            (y.data_ptr() & (15 if y.dtype == torch.float else 7)) == 0 and
++            (y2 is None or (y2.device == x.device and y2.dtype == y.dtype and y2.is_contiguous() and
++                            y2.shape == y.shape and (y2.data_ptr() & (15 if y2.dtype == torch.float else 7)) == 0))
+         ):
+             # Deferred into the next read of these streams (wr_site), or hc_flush
+             params["hc_pending"] = (x, y, None, None, (_WR_PENDING, self._wg, y2))
+diff --git a/exllamav3/modules/module.py b/exllamav3/modules/module.py
+index 88f89107..9c654c74 100644
+--- a/exllamav3/modules/module.py
++++ b/exllamav3/modules/module.py
+@@ -121,6 +121,11 @@ class Module(ABC):
+ 
+     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
+         if x.device != self.device:
++            # Flush any deferred hyperconnection/WideResidual write before a storage-replacing
++            # cross-device transfer so the last sublayer's contribution is not left behind
++            if "hc_pending" in params:
++                from .hyperconnections import hc_flush
++                hc_flush(params)
+             # Pinned CPU sources (e.g. the generator's staged input IDs) upload without
+             # blocking the host; the copy is stream-ordered ahead of the consuming kernels.
+             # Device-to-device moves go through to_device, which bounces them via host memory
+diff --git a/exllamav3/modules/transformer.py b/exllamav3/modules/transformer.py
+index 994e2d2b..e1e59e69 100644
+--- a/exllamav3/modules/transformer.py
++++ b/exllamav3/modules/transformer.py
+@@ -213,8 +213,9 @@ class TransformerBlock(Module):
+             pair = self.attn_hc.mix_norm_pair(x, params, self.attn_norm, self.alt_mlp_hc, self.alt_mlp_norm)
+             if pair is not None:
+                 alt_resid = pair[3]
++        early_issued = False
+         if (
+-            want_alt and self.attn.device == self.device and
++            want_alt and not fuse_in and self.attn.device == self.device and
+             hasattr(self.mlp, "can_issue_early") and
+             self.mlp.can_issue_early(x.shape[0] * x.shape[1], params)
+         ):
+@@ -225,166 +226,178 @@ class TransformerBlock(Module):
+                     if self.alt_mlp_norm is not None else r.half()
+                 )
+             self.mlp.issue_early(alt_resid, params)
++            early_issued = True
+ 
+-        if self.attn:
+-            if self.attn_hc:
+-                if pair is not None:
+-                    hc_post, hc_comb, y, normed = pair[0], pair[1], pair[2], True
++        try:
++            if self.attn:
++                if self.attn_hc:
++                    if pair is not None:
++                        hc_post, hc_comb, y, normed = pair[0], pair[1], pair[2], True
++                    else:
++                        hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
++                    if self.attn_norm and not normed:
++                        # Normalize from the collapse's own precision (fp32 on the carry path, see
++                        # HyperConnection.mix_norm) rather than a half copy of it
++                        y = self.attn_norm.forward(y, params, out_dtype = torch.half)
++                    elif not isinstance(y, tuple):
++                        # (a tuple: one normed input per role, see AttnResidual.mix_norm)
++                        y = y.half()
++                elif fuse_in_ar:
++                    y = backend.all_reduce_resid_rmsnorm(pending, x, self.attn_norm, pending_ar, out_dtype = torch.half)
++                elif fuse_in:
++                    y = self.attn_norm.forward(pending, params, out_dtype = torch.half, residual_in = x)
++                elif self.attn_norm:
++                    y = self.attn_norm.forward(x, params, out_dtype = torch.half)
++                else:
++                    y = x.half()
++                can_defer_attn_ar = (
++                    getattr(backend, "direct_max_wire", 0) > 0 and backend.supports_fused_ar_rmsnorm(x) and
++                    self.attn.tp_reduce and self.attn.tp_owner is None and
++                    self.attn.device == self.device and
++                    not self.attn_hc and self.attn_resid_scalar is None and self.attn_post_norm is None and
++                    not params.get("prefill") and
++                    self.mlp is not None and not self.mlp_hc and isinstance(self.mlp_norm, RMSNorm) and
++                    not self.mlp_norm.span_heads and self.mlp_norm.groups == 1 and
++                    not self.mlp_norm.skip_mm_embeddings and
++                    self.mlp_norm.key not in params.get("export_state_norm_keys", ())
++                )
++                if self.attn.device != self.device:
++                    # Attention pinned to the split's attention device (Model.load attn_device): its fp16
++                    # input and output are what crosses, the residual streams stay here
++                    y = self.attn.forward(self.attn.prepare_for_device(y, params), params)
++                    y = to_device(y, self.device)
++                elif can_defer_attn_ar:
++                    backend.arm_defer_all_reduce(True)
++                    try:
++                        y = self.attn.forward(y, params)
++                    finally:
++                        backend.arm_defer_all_reduce(False)
++                    deferred_attn = backend.take_deferred_all_reduce()
++                    if deferred_attn is not None:
++                        ar_t, ar_c = deferred_attn
++                        if ar_t is y and y.shape == x.shape and self.mlp_norm.can_fuse_residual(x, y) and backend.can_direct_all_reduce(y):
++                            y_resid = y
++                            y_resid_ar = ar_c
++                        else:
++                            backend.all_reduce(ar_t, ar_c)
+                 else:
+-                    hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
+-                if self.attn_norm and not normed:
+-                    # Normalize from the collapse's own precision (fp32 on the carry path, see
+-                    # HyperConnection.mix_norm) rather than a half copy of it
+-                    y = self.attn_norm.forward(y, params, out_dtype = torch.half)
+-                elif not isinstance(y, tuple):
+-                    # (a tuple: one normed input per role, see AttnResidual.mix_norm)
+-                    y = y.half()
+-            elif fuse_in_ar:
+-                y = backend.all_reduce_resid_rmsnorm(pending, x, self.attn_norm, pending_ar, out_dtype = torch.half)
+-            elif fuse_in:
+-                y = self.attn_norm.forward(pending, params, out_dtype = torch.half, residual_in = x)
+-            elif self.attn_norm:
+-                y = self.attn_norm.forward(x, params, out_dtype = torch.half)
+-            else:
+-                y = x.half()
+-            can_defer_attn_ar = (
+-                getattr(backend, "direct_max_wire", 0) > 0 and backend.supports_fused_ar_rmsnorm(x) and
+-                self.attn.tp_reduce and self.attn.tp_owner is None and
+-                self.attn.device == self.device and
+-                not self.attn_hc and self.attn_resid_scalar is None and self.attn_post_norm is None and
+-                not params.get("prefill") and
+-                self.mlp is not None and not self.mlp_hc and isinstance(self.mlp_norm, RMSNorm) and
+-                not self.mlp_norm.span_heads and self.mlp_norm.groups == 1 and
+-                not self.mlp_norm.skip_mm_embeddings and
+-                self.mlp_norm.key not in params.get("export_state_norm_keys", ())
+-            )
+-            if self.attn.device != self.device:
+-                # Attention pinned to the split's attention device (Model.load attn_device): its fp16
+-                # input and output are what crosses, the residual streams stay here
+-                y = self.attn.forward(self.attn.prepare_for_device(y, params), params)
+-                y = to_device(y, self.device)
+-            elif can_defer_attn_ar:
+-                backend.arm_defer_all_reduce(True)
+-                try:
+                     y = self.attn.forward(y, params)
+-                finally:
+-                    backend.arm_defer_all_reduce(False)
+-                deferred_attn = backend.take_deferred_all_reduce()
+-                if deferred_attn is not None:
+-                    ar_t, ar_c = deferred_attn
+-                    if ar_t is y and y.shape == x.shape and self.mlp_norm.can_fuse_residual(x, y) and backend.can_direct_all_reduce(y):
++                if params.get("prefill") and not export_state:
++                    return x
++                # Alternate pre-attention MLP input (e.g. NemoChonk Shortcut MoE: routed experts read
++                # pre-attention state via params["residual"] while shared experts read post-attention x)
++                if alt_resid is None and (self.alt_mlp_hc is not None or self.alt_mlp_norm is not None):
++                    r = self.alt_mlp_hc.forward(x, params) if self.alt_mlp_hc is not None else x
++                    alt_resid = (
++                        self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
++                        if self.alt_mlp_norm is not None else r.half()
++                    )
++                if y_resid_ar is None:
++                    if self.attn_resid_scalar is not None:
++                        y *= self.attn_resid_scalar
++                    if self.attn_hc:
++                        if self.attn_post_norm:
++                            # Sandwich norm: the sublayer output is normalized before it joins the streams
++                            y = self.attn_post_norm.forward(y, params, out_dtype = torch.float)
++                        x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
++                    elif self.attn_post_norm:
++                        self.attn_post_norm.forward(y, params, residual = x)
++                    elif self.mlp is not None and self.mlp_norm is not None and self.mlp_norm.can_fuse_residual(x, y):
+                         y_resid = y
+-                        y_resid_ar = ar_c
+                     else:
+-                        backend.all_reduce(ar_t, ar_c)
+-            else:
+-                y = self.attn.forward(y, params)
+-            if params.get("prefill") and not export_state:
+-                return x
+-            # Alternate pre-attention MLP input (e.g. NemoChonk Shortcut MoE: routed experts read
+-            # pre-attention state via params["residual"] while shared experts read post-attention x)
+-            if alt_resid is None and (self.alt_mlp_hc is not None or self.alt_mlp_norm is not None):
+-                r = self.alt_mlp_hc.forward(x, params) if self.alt_mlp_hc is not None else x
+-                alt_resid = (
+-                    self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
+-                    if self.alt_mlp_norm is not None else r.half()
+-                )
+-            if y_resid_ar is None:
+-                if self.attn_resid_scalar is not None:
+-                    y *= self.attn_resid_scalar
+-                if self.attn_hc:
+-                    if self.attn_post_norm:
+-                        # Sandwich norm: the sublayer output is normalized before it joins the streams
+-                        y = self.attn_post_norm.forward(y, params, out_dtype = torch.float)
+-                    x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
+-                elif self.attn_post_norm:
+-                    self.attn_post_norm.forward(y, params, residual = x)
+-                elif self.mlp is not None and self.mlp_norm is not None and self.mlp_norm.can_fuse_residual(x, y):
+-                    y_resid = y
+-                else:
+-                    x += y
+-
+-        if self.mlp:
+-            if self.mlp_hc:
+-                hc_post, hc_comb, y, normed = self.mlp_hc.mix_norm(x, params, self.mlp_norm)
+-                if self.mlp_norm and not normed:
+-                    # Normalize from the collapse's own precision (fp32 on the carry path, see
+-                    # HyperConnection.mix_norm) rather than a half copy of it
+-                    y = self.mlp_norm.forward(y, params, out_dtype = torch.half)
+-                else:
+-                    y = y.half()
+-                if self.attn is not None and alt_resid is not None:
+-                    params["residual"] = alt_resid
+-            else:
+-                params["residual"] = alt_resid if (self.attn is not None and alt_resid is not None) else x
+-                if y_resid_ar is not None:
+-                    y = backend.all_reduce_resid_rmsnorm(y_resid, x, self.mlp_norm, y_resid_ar, out_dtype = torch.half)
+-                elif y_resid is not None:
+-                    y = self.mlp_norm.forward(y_resid, params, out_dtype = torch.half, residual_in = x)
+-                elif self.mlp_norm:
+-                    y = self.mlp_norm.forward(x, params, out_dtype = torch.half)
++                        x += y
++
++            if self.mlp:
++                if self.mlp_hc:
++                    hc_post, hc_comb, y, normed = self.mlp_hc.mix_norm(x, params, self.mlp_norm)
++                    if self.mlp_norm and not normed:
++                        # Normalize from the collapse's own precision (fp32 on the carry path, see
++                        # HyperConnection.mix_norm) rather than a half copy of it
++                        y = self.mlp_norm.forward(y, params, out_dtype = torch.half)
++                    else:
++                        y = y.half()
++                    if self.attn is not None and alt_resid is not None:
++                        params["residual"] = alt_resid
+                 else:
+-                    y = x.half()
+-            can_defer_mlp_ar = (
+-                getattr(backend, "direct_max_wire", 0) > 0 and backend.supports_fused_ar_rmsnorm(x) and
+-                self.mlp.tp_reduce and self.mlp.tp_owner is None and
+-                not self.mlp_hc and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
+-                getattr(self.mlp, "routed_post_norm", None) is None and
+-                getattr(self.mlp, "shared_experts_post_norm", None) is None and
+-                params.get("resid_defer") and "forward" not in self.__dict__ and
+-                not export_state and self.layer_scalar_f is None and
+-                (out_dtype or self.out_dtype) in (None, x.dtype)
+-            )
+-            deferred_mlp = None
+-            # MoE shared-expert sum handed back separately and folded into the deferred residual write
+-            # (WideResidual.apply_ y2) instead of its own add launch
+-            defer_shared = (
+-                self.mlp_hc is not None and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
+-                hasattr(self.mlp_hc, "can_defer_y2") and self.mlp_hc.can_defer_y2(x) and
+-                getattr(self.mlp, "can_defer_shared", False)
+-            )
+-            if defer_shared:
+-                params["moe_defer_shared"] = True
+-            if can_defer_mlp_ar:
+-                backend.arm_defer_all_reduce(True)
++                    params["residual"] = alt_resid if (self.attn is not None and alt_resid is not None) else x
++                    if y_resid_ar is not None:
++                        y = backend.all_reduce_resid_rmsnorm(y_resid, x, self.mlp_norm, y_resid_ar, out_dtype = torch.half)
++                    elif y_resid is not None:
++                        y = self.mlp_norm.forward(y_resid, params, out_dtype = torch.half, residual_in = x)
++                    elif self.mlp_norm:
++                        y = self.mlp_norm.forward(x, params, out_dtype = torch.half)
++                    else:
++                        y = x.half()
++                can_defer_mlp_ar = (
++                    getattr(backend, "direct_max_wire", 0) > 0 and backend.supports_fused_ar_rmsnorm(x) and
++                    self.mlp.tp_reduce and self.mlp.tp_owner is None and
++                    not self.mlp_hc and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
++                    getattr(self.mlp, "routed_post_norm", None) is None and
++                    getattr(self.mlp, "shared_experts_post_norm", None) is None and
++                    params.get("resid_defer") and "forward" not in self.__dict__ and
++                    not export_state and self.layer_scalar_f is None and
++                    (out_dtype or self.out_dtype) in (None, x.dtype)
++                )
++                deferred_mlp = None
++                # MoE shared-expert sum handed back separately and folded into the deferred residual write
++                # (WideResidual.apply_ y2) instead of its own add launch
++                defer_shared = (
++                    self.mlp_hc is not None and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
++                    hasattr(self.mlp_hc, "can_defer_y2") and self.mlp_hc.can_defer_y2(x) and
++                    getattr(self.mlp, "can_defer_shared", False)
++                )
++                y2 = None
++                if defer_shared:
++                    params["moe_defer_shared"] = True
+                 try:
+-                    y = self.mlp.forward(y, params)
++                    if can_defer_mlp_ar:
++                        backend.arm_defer_all_reduce(True)
++                        try:
++                            y = self.mlp.forward(y, params)
++                        finally:
++                            backend.arm_defer_all_reduce(False)
++                        deferred_mlp = backend.take_deferred_all_reduce()
++                    else:
++                        y = self.mlp.forward(y, params)
++                    if defer_shared:
++                        y2 = params.pop("moe_shared_out", None)
+                 finally:
+-                    backend.arm_defer_all_reduce(False)
+-                deferred_mlp = backend.take_deferred_all_reduce()
+-            else:
+-                y = self.mlp.forward(y, params)
+-            y2 = None
+-            if defer_shared:
+-                params.pop("moe_defer_shared", None)
+-                y2 = params.pop("moe_shared_out", None)
+-            if deferred_mlp is not None:
+-                ar_t, ar_c = deferred_mlp
+-                if ar_t is y and y.shape == x.shape and backend.can_direct_all_reduce(y):
++                    if defer_shared:
++                        params.pop("moe_defer_shared", None)
++                        if y2 is None:
++                            params.pop("moe_shared_out", None)
++                if deferred_mlp is not None:
++                    ar_t, ar_c = deferred_mlp
++                    if ar_t is y and y.shape == x.shape and backend.can_direct_all_reduce(y):
++                        params["resid_pending"] = y
++                        params["resid_pending_ar"] = ar_c
++                        return x
++                    backend.all_reduce(ar_t, ar_c)
++                if self.mlp_resid_scalar is not None:
++                    y *= self.mlp_resid_scalar
++                if self.mlp_hc:
++                    if self.mlp_post_norm:
++                        y = self.mlp_post_norm.forward(y, params, out_dtype = torch.float)
++                    if y2 is not None:
++                        x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params, y2 = y2)
++                    else:
++                        x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
++                elif self.mlp_post_norm:
++                    self.mlp_post_norm.forward(y, params, residual = x)
++                elif (
++                    params.get("resid_defer") and "forward" not in self.__dict__ and
++                    not export_state and self.layer_scalar_f is None and
++                    (out_dtype or self.out_dtype) in (None, x.dtype)
++                ):
+                     params["resid_pending"] = y
+-                    params["resid_pending_ar"] = ar_c
+                     return x
+-                backend.all_reduce(ar_t, ar_c)
+-            if self.mlp_resid_scalar is not None:
+-                y *= self.mlp_resid_scalar
+-            if self.mlp_hc:
+-                if self.mlp_post_norm:
+-                    y = self.mlp_post_norm.forward(y, params, out_dtype = torch.float)
+-                if y2 is not None:
+-                    x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params, y2 = y2)
+                 else:
+-                    x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
+-            elif self.mlp_post_norm:
+-                self.mlp_post_norm.forward(y, params, residual = x)
+-            elif (
+-                params.get("resid_defer") and "forward" not in self.__dict__ and
+-                not export_state and self.layer_scalar_f is None and
+-                (out_dtype or self.out_dtype) in (None, x.dtype)
+-            ):
+-                params["resid_pending"] = y
+-                return x
+-            else:
+-                x += y
++                    x += y
++        finally:
++            if early_issued:
++                early = params.pop("moe_early", None)
++                if early is not None and early[0] is self.mlp:
++                    self.mlp.cpu_split_discard(early[5])
+ 
+         if self.hc_leave:
+             hc_flush(params)
+@@ -428,9 +441,11 @@ class TransformerBlock(Module):
+             hc_flush(params)
+             x *= self.layer_scalar_f
+ 
+-        # A monkey-patched Module.forward (steering, activation capture) expects the returned
+-        # tensor to carry this block's completed residual, not an unapplied params["hc_pending"]
+-        if "forward" in self.__dict__ and "hc_pending" in params:
++        # A monkey-patched Module.forward (steering, activation capture) or a storage-replacing
++        # dtype conversion expects the returned tensor to carry this block's completed residual,
++        # not an unapplied params["hc_pending"]
++        target_dtype = out_dtype if out_dtype is not None else self.out_dtype
++        if "hc_pending" in params and ("forward" in self.__dict__ or (target_dtype is not None and target_dtype != x.dtype)):
+             hc_flush(params)
+ 
+         return to2(x, out_dtype, self.out_dtype)
+diff --git a/exllamav3/util/tensor.py b/exllamav3/util/tensor.py
+index 5d25f936..74a293d4 100644
+--- a/exllamav3/util/tensor.py
++++ b/exllamav3/util/tensor.py
+@@ -232,6 +232,10 @@ class GTensorCache:
+ 
+     def make_key(self, device, shape, dtype, x):
+         device = torch.device(device)
++        if device.type == "cuda":
++            sid = torch.cuda.current_stream(device).cuda_stream
++            if sid != 0 and not torch.cuda.is_current_stream_capturing():
++                return f"{device}/s{sid}/{str(shape)}/{str(dtype)}/{x}"
+         return f"{device}/{str(shape)}/{str(dtype)}/{x}"
+ 
+     def get(self, device, shape, dtype, x = ""):
+diff --git a/tests/kernels/hyperconnections/test_wr_site.py b/tests/kernels/hyperconnections/test_wr_site.py
+index 77bca120..56c969ce 100644
+--- a/tests/kernels/hyperconnections/test_wr_site.py
++++ b/tests/kernels/hyperconnections/test_wr_site.py
+@@ -34,8 +34,6 @@ def norm_ref(s, w, eps, cb, cs):
+ def test_wr_site_bit_exact(device, rows, dim, H, y_dtype, pending, w_dtype, with_y2):
+     if with_y2 and not pending:
+         pytest.skip("y2 is part of a pending write")
+-    if w_dtype == torch.bfloat16 and H != 3:
+-        pytest.skip("bfloat16 norm weights are instantiated for 3 streams")
+     g = torch.Generator(device = device).manual_seed(rows * 131 + dim + H)
+     x0 = torch.randn((rows, H, dim), device = device, generator = g) * 3
+     y = (torch.randn((rows, dim), device = device, generator = g) * 2).to(y_dtype)
+@@ -145,3 +143,91 @@ def test_wide_residual_fused_sites_match_eager(device, monkeypatch, rows):
+     assert "hc_pending" not in params
+     for a, b in zip(ref, fused):
+         assert torch.equal(a, b)
++
++
++def test_wr_site_mixed_paired_norm_dtypes_falls_back(device):
++    """Paired reads with mismatched norm weight dtypes (half vs bfloat16) must fall back cleanly
++    to eager instead of throwing in ext.wr_site."""
++    H, D = 3, 256
++    wr0 = _wr(device, H, D, True, 11)
++    wr1 = _wr(device, H, D, False, 12)
++    n0 = _Norm(D, device, 13)
++    n1 = _Norm(D, device, 14)
++    n1.weight = n1.weight.to(torch.bfloat16)
++    x = torch.randn((1, 2, H, D), device = device)
++    assert wr0.mix_norm_pair(x, {}, n0, wr1, n1) is None
++
++
++def test_wr_site_validation_errors(device):
++    H, D = 3, 256
++    x = torch.randn((2, H, D), device = device)
++    a0 = torch.rand((H,))
++    o0 = torch.empty((2, D), dtype = torch.float, device = device)
++    # dim == 0
++    with pytest.raises(RuntimeError):
++        ext.wr_site(torch.empty((2, H, 0), device = device), None, None, None, *NONE_READ, *NONE_READ)
++    # CPU x
++    with pytest.raises(RuntimeError):
++        ext.wr_site(x.cpu(), None, None, None, a0, None, o0.cpu(), 0.0, 0.0, 1.0, False, *NONE_READ)
++    # Output on wrong device (CPU)
++    with pytest.raises(RuntimeError):
++        ext.wr_site(x, None, None, None, a0, None, o0.cpu(), 0.0, 0.0, 1.0, False, *NONE_READ)
++
++
++def test_wr_site_exception_preserves_hc_pending(device, monkeypatch):
++    """If ext.wr_site throws during fused_read, params['hc_pending'] must remain intact."""
++    H, D = 3, 256
++    wr0 = _wr(device, H, D, True, 21)
++    wr1 = _wr(device, H, D, False, 22)
++    x = torch.randn((1, 2, H, D), device = device)
++    y = torch.randn((1, 2, D), device = device)
++    params = {}
++    wr0.apply_(x, y, wr0._w, wr0._gamma, params)
++    assert "hc_pending" in params
++
++    monkeypatch.setattr(ext, "wr_site", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
++    with pytest.raises(RuntimeError, match = "boom"):
++        wr1.fused_read(x, params)
++    assert "hc_pending" in params
++
++
++def test_wr_pending_flushed_by_hyperconnection_and_prepare_for_device(device):
++    """A WideResidual pending record must be flushed cleanly before cross-device transfer or
++    before an incompatible HyperConnection / GatedResidual site reads the streams."""
++    H, D = 3, 256
++    wr = _wr(device, H, D, True, 31)
++    readout = _wr(device, H, D, False, 32)
++    readout.device = torch.device("cpu")
++
++    x0 = torch.randn((1, 2, H, D), device = device)
++    y = torch.randn((1, 2, D), device = device)
++    # Reference eager update
++    xr = x0.clone()
++    xr.mul_(wr._gamma).add_(wr._w * y.unsqueeze(2))
++
++    # Cross-device transfer via WideResidual.prepare_for_device must flush BEFORE copy
++    xf = x0.clone()
++    params = {}
++    wr.apply_(xf, y, wr._w, wr._gamma, params)
++    assert "hc_pending" in params
++    moved = readout.prepare_for_device(xf, params)
++    assert "hc_pending" not in params
++    assert moved.device.type == "cpu"
++    assert torch.equal(moved, xr.cpu())
++
++    # Incompatible HyperConnection site must flush WideResidual pending instead of crashing
++    xf2 = x0.clone()
++    params2 = {}
++    wr.apply_(xf2, y, wr._w, wr._gamma, params2)
++    hc = hcm.HyperConnection.__new__(hcm.HyperConnection)
++    hc.hc_mult = H
++    hc.comb = False
++    hc.carry_pre = False
++    hc.pre_scale = 1.0
++    hc.post_scale = 2.0
++    hc.post_eps = 0.0
++    hc._mix_identity = lambda s: (None, None, s.mean(dim = 2))
++    hc.mix_norm(xf2, params2, None)
++    assert "hc_pending" not in params2
++    assert torch.equal(xf2, xr)
++
+diff --git a/tests/kernels/routing/test_routing_ds3_fused.py b/tests/kernels/routing/test_routing_ds3_fused.py
+new file mode 100644
+index 00000000..24e45b2f
+--- /dev/null
++++ b/tests/kernels/routing/test_routing_ds3_fused.py
+@@ -0,0 +1,140 @@
++"""
++Fused single-group DS3 router (ext.routing_ds3_bsz1_fused) and RoutingCFG concurrent-stream tests:
++- Bit-exact parity against routing_gemv_f32 + routing_ds3_group for R = 1..8, E = 64/256/512,
++  with and without bias, sigmoid & sqrtsp.
++- Concurrent launches on independent non-default CUDA streams sharing a RoutingCFG (different row
++  counts) must not race on route_counter or g_tensor_cache workspaces.
++- Input validation errors (empty counter, k=0, E=0, R=0/9, odd k, non-contiguous bias).
++"""
++import pytest
++import torch
++
++from exllamav3.ext import exllamav3_ext as ext
++from exllamav3.modules.block_sparse_mlp_routing import (
++    RoutingCFG,
++    ROUTING_ACT_SIGMOID,
++    ROUTING_ACT_SQRTSP,
++    routing_ds3,
++)
++
++pytestmark = pytest.mark.routing
++
++
++@pytest.mark.parametrize("R", [1, 2, 3, 4, 8])
++@pytest.mark.parametrize("E,K", [(64, 4), (256, 8), (512, 8)])
++@pytest.mark.parametrize("with_bias", [False, True])
++@pytest.mark.parametrize("act_fn", [ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP])
++def test_routing_ds3_fused_bit_exact(device, R, E, K, with_bias, act_fn):
++    k = 256
++    g = torch.Generator(device = device).manual_seed(R * 1009 + E * 17 + int(with_bias) + act_fn * 7)
++    x = torch.randn((R, k), device = device, generator = g).half()
++    gate_t = torch.randn((E, k), device = device, generator = g).half()
++    bias = torch.randn((E,), device = device, generator = g, dtype = torch.float) if with_bias else None
++
++    ref_scores = torch.empty((R, E), dtype = torch.float, device = device)
++    ref_idx = torch.empty((R, K), dtype = torch.long, device = device)
++    ref_w = torch.empty((R, K), dtype = torch.half, device = device)
++    ext.routing_gemv_f32(x, gate_t, ref_scores)
++    ext.routing_ds3_group(ref_scores, bias, ref_idx, ref_w, 2.5, act_fn, 1, 1)
++
++    got_scores = torch.empty((R, E), dtype = torch.float, device = device)
++    got_idx = torch.empty((R, K), dtype = torch.long, device = device)
++    got_w = torch.empty((R, K), dtype = torch.half, device = device)
++    ctr = torch.zeros((1,), dtype = torch.int32, device = device)
++    ext.routing_ds3_bsz1_fused(x, gate_t, got_scores, bias, got_idx, got_w, 2.5, act_fn, ctr)
++
++    assert torch.equal(got_scores, ref_scores)
++    assert torch.equal(got_idx, ref_idx)
++    assert torch.equal(got_w, ref_w)
++    assert int(ctr.item()) == 0
++
++
++def test_routing_ds3_concurrent_streams_isolated(device):
++    """Concurrent calls to routing_ds3 on two separate non-default streams with different row
++    counts must not collide on route_counter or g_tensor_cache scratch buffers."""
++    E, K, k = 512, 8, 512
++    g = torch.Generator(device = device).manual_seed(42)
++    gate = torch.randn((k, E), device = device, generator = g).half()
++    bias = torch.randn((E,), device = device, generator = g, dtype = torch.float)
++    cfg = RoutingCFG(
++        gate_tensor = gate,
++        gate_tensor_t = gate.T.contiguous(),
++        num_experts = E,
++        num_experts_per_tok = K,
++        router_logits_bsz1 = torch.empty((1, E), dtype = torch.half, device = device),
++        routing_weights_bsz1 = torch.empty((1, K), dtype = torch.half, device = device),
++        selected_experts_bsz1 = torch.empty((1, K), dtype = torch.long, device = device),
++        e_score_correction_bias = bias,
++        e_score_bias_h = None,
++        routed_scaling_factor = 1.0,
++        n_group = 1,
++        topk_group = 1,
++        per_expert_scale = None,
++    )
++
++    x1 = torch.randn((1, k), device = device, generator = g).half()
++    x4 = torch.randn((4, k), device = device, generator = g).half()
++
++    # Golden references on default stream
++    ref_sel1, ref_w1 = routing_ds3(1, cfg, x1, {})
++    ref_sel1, ref_w1 = ref_sel1.clone(), ref_w1.clone()
++    ref_sel4, ref_w4 = routing_ds3(4, cfg, x4, {})
++    ref_sel4, ref_w4 = ref_sel4.clone(), ref_w4.clone()
++    torch.cuda.synchronize(device)
++
++    s1 = torch.cuda.Stream(device = device)
++    s2 = torch.cuda.Stream(device = device)
++    outs1, outs4 = [], []
++    for _ in range(32):
++        with torch.cuda.stream(s1):
++            sel1, w1 = routing_ds3(1, cfg, x1, {})
++            outs1.append((sel1.clone(), w1.clone()))
++        with torch.cuda.stream(s2):
++            sel4, w4 = routing_ds3(4, cfg, x4, {})
++            outs4.append((sel4.clone(), w4.clone()))
++    torch.cuda.synchronize(device)
++
++    for sel1, w1 in outs1:
++        assert torch.equal(sel1, ref_sel1)
++        assert torch.equal(w1, ref_w1)
++    for sel4, w4 in outs4:
++        assert torch.equal(sel4, ref_sel4)
++        assert torch.equal(w4, ref_w4)
++    for c in (cfg.route_counters or {}).values():
++        assert int(c.item()) == 0
++
++
++def test_routing_ds3_fused_validation(device):
++    E, K, k = 64, 4, 32
++    x = torch.randn((2, k), device = device).half()
++    gate_t = torch.randn((E, k), device = device).half()
++    scores = torch.empty((2, E), dtype = torch.float, device = device)
++    idx = torch.empty((2, K), dtype = torch.long, device = device)
++    w = torch.empty((2, K), dtype = torch.half, device = device)
++    ctr = torch.zeros((1,), dtype = torch.int32, device = device)
++
++    # Empty counter
++    with pytest.raises(RuntimeError):
++        ext.routing_ds3_bsz1_fused(x, gate_t, scores, None, idx, w, 1.0, 0, torch.empty((0,), dtype = torch.int32, device = device))
++    # CPU tensor
++    with pytest.raises(RuntimeError):
++        ext.routing_ds3_bsz1_fused(x.cpu(), gate_t, scores, None, idx, w, 1.0, 0, ctr)
++    # R > 8
++    x9 = torch.randn((9, k), device = device).half()
++    s9 = torch.empty((9, E), dtype = torch.float, device = device)
++    i9 = torch.empty((9, K), dtype = torch.long, device = device)
++    w9 = torch.empty((9, K), dtype = torch.half, device = device)
++    with pytest.raises(RuntimeError):
++        ext.routing_ds3_bsz1_fused(x9, gate_t, s9, None, i9, w9, 1.0, 0, ctr)
++    # Non-contiguous bias
++    bad_bias = torch.randn((E * 2,), dtype = torch.float, device = device)[::2]
++    with pytest.raises(RuntimeError):
++        ext.routing_ds3_bsz1_fused(x, gate_t, scores, bad_bias, idx, w, 1.0, 0, ctr)
++    # k == 0
++    with pytest.raises(RuntimeError):
++        ext.routing_ds3_bsz1_fused(
++            torch.empty((1, 0), dtype = torch.half, device = device),
++            torch.empty((E, 0), dtype = torch.half, device = device),
++            torch.empty((1, E), dtype = torch.float, device = device),
++            None, idx[:1], w[:1], 1.0, 0, ctr,
++        )
+diff --git a/tests/modules/test_nemochonk_moe_early.py b/tests/modules/test_nemochonk_moe_early.py
+index 400bf60c..534d1bae 100644
+--- a/tests/modules/test_nemochonk_moe_early.py
++++ b/tests/modules/test_nemochonk_moe_early.py
+@@ -88,3 +88,183 @@ def test_moe_early_issue_disabled_by_env(monkeypatch):
+     m.alt_residual_channel = True
+     m.cpu_split_first = 16
+     assert not m.can_issue_early(1, {})
++
++
++class _DummyNorm(torch.nn.Module):
++    def __init__(self, D, device):
++        super().__init__()
++        self.key = "dummy_norm"
++        self.weight = torch.ones((D,), dtype = torch.half, device = device)
++        self.rms_norm_eps = 1e-5
++        self.constant_bias = 0.0
++        self.constant_scale = 1.0
++        self.span_heads = False
++        self.groups = 1
++        self.skip_mm_embeddings = False
++
++
++@torch.inference_mode()
++def test_single_stream_fuse_in_disables_early_issue_and_preserves_residual(device):
++    """When fuse_in is active on a single-stream Shortcut-MoE block, early issue must NOT read
++    the incomplete residual before attn_norm adds resid_pending."""
++    from exllamav3.modules import RMSNorm, TransformerBlock
++    D = 64
++
++    def mk_norm(key):
++        n = RMSNorm.__new__(RMSNorm)
++        n.key = key
++        n.device = device
++        n.weight = torch.ones((D,), dtype = torch.half, device = device)
++        n.rms_norm_eps = 1e-5
++        n.constant_bias = 0.0
++        n.constant_scale = 1.0
++        n.span_heads = False
++        n.groups = 1
++        n.skip_mm_embeddings = False
++        n.out_dtype = torch.half
++        n.modules = []
++        return n
++
++    seen = {"early_called": 0, "mlp_resid": None}
++
++    dev = device
++
++    class _FakeAttn:
++        device = dev
++        tp_reduce = False
++        tp_owner = None
++        def forward(self, y, params):
++            return torch.zeros_like(y, dtype = torch.float)
++
++    class _FakeMLP:
++        device = dev
++        tp_reduce = False
++        tp_owner = None
++        can_defer_shared = False
++        def can_issue_early(self, rows, params):
++            return True
++        def issue_early(self, alt_resid, params):
++            seen["early_called"] += 1
++        def forward(self, y, params):
++            seen["mlp_resid"] = params["residual"].clone()
++            return torch.zeros_like(y, dtype = torch.float)
++
++    blk = TransformerBlock.__new__(TransformerBlock)
++    blk.device = device
++    blk.layer_idx = 1
++    blk.attn_hc = None
++    blk.mlp_hc = None
++    blk.alt_mlp_hc = None
++    blk.attn_norm = mk_norm("attn_norm")
++    blk.alt_mlp_norm = mk_norm("alt_norm")
++    blk.mlp_norm = mk_norm("mlp_norm")
++    blk.attn = _FakeAttn()
++    blk.mlp = _FakeMLP()
++    blk.attn_post_norm = None
++    blk.mlp_post_norm = None
++    blk.attn_resid_scalar = None
++    blk.mlp_resid_scalar = None
++    blk.layer_scalar_f = None
++    blk.hc_enter = False
++    blk.hc_leave = False
++    blk.out_dtype = None
++
++    x = torch.randn((1, 2, D), dtype = torch.float, device = device)
++    pending = torch.randn((1, 2, D), dtype = torch.float, device = device) * 5.0
++    expected_alt = blk.alt_mlp_norm.forward(x + pending, {}, out_dtype = torch.half)
++
++    params = {"resid_pending": pending.clone()}
++    blk.forward(x.clone(), params)
++
++    assert seen["early_called"] == 0, "early issue ran while fuse_in had not yet added resid_pending"
++    assert torch.allclose(seen["mlp_resid"], expected_alt, atol = 1e-3, rtol = 1e-3)
++
++
++@torch.inference_mode()
++def test_mixer_exception_discards_early_handle_and_cleans_defer_shared(device):
++    """If attn throws after issue_early, TransformerBlock must discard the early handle.
++    If mlp throws with defer_shared, moe_defer_shared and moe_shared_out must be cleaned up."""
++    from exllamav3.modules import TransformerBlock
++    D = 64
++    events = {"discarded": []}
++
++    dev = device
++
++    class _BoomAttn:
++        device = dev
++        tp_reduce = False
++        tp_owner = None
++        def forward(self, y, params):
++            raise RuntimeError("attn OOM")
++
++    class _OkAttn:
++        device = dev
++        tp_reduce = False
++        tp_owner = None
++        def forward(self, y, params):
++            return torch.zeros_like(y, dtype = torch.float)
++
++    class _FakeMLP:
++        device = dev
++        tp_reduce = False
++        tp_owner = None
++        can_defer_shared = True
++        def can_issue_early(self, rows, params):
++            return True
++        def issue_early(self, alt_resid, params):
++            params["moe_early"] = (self, alt_resid, None, None, None, ("fused", "sentinel_handle"))
++        def cpu_split_discard(self, handle):
++            events["discarded"].append(handle)
++        def forward(self, y, params):
++            params["moe_shared_out"] = torch.zeros_like(y, dtype = torch.float)
++            raise RuntimeError("mlp boom")
++
++    class _FakeWR:
++        def can_defer_y2(self, x):
++            return True
++        def mix_norm(self, x, params, norm):
++            return None, None, x.half(), True
++
++    blk = TransformerBlock.__new__(TransformerBlock)
++    blk.device = device
++    blk.layer_idx = 0
++    blk.attn_hc = None
++    blk.mlp_hc = None
++    blk.alt_mlp_hc = None
++    blk.attn_norm = None
++    blk.alt_mlp_norm = None
++    blk.mlp_norm = None
++    blk.attn = _BoomAttn()
++    blk.mlp = _FakeMLP()
++    blk.attn_post_norm = None
++    blk.mlp_post_norm = None
++    blk.attn_resid_scalar = None
++    blk.mlp_resid_scalar = None
++    blk.layer_scalar_f = None
++    blk.hc_enter = False
++    blk.hc_leave = False
++    blk.out_dtype = None
++
++    # Force want_alt True via alt_mlp_norm stub
++    class _PassNorm:
++        def forward(self, r, params, out_dtype = torch.half):
++            return r.to(out_dtype)
++    blk.alt_mlp_norm = _PassNorm()
++
++    x = torch.randn((1, 2, D), dtype = torch.float, device = device)
++    params = {}
++    with pytest.raises(RuntimeError, match = "attn OOM"):
++        blk.forward(x.clone(), params)
++    assert "moe_early" not in params
++    assert events["discarded"] == [("fused", "sentinel_handle")]
++
++    # Now test defer_shared cleanup when mlp throws
++    blk.attn = _OkAttn()
++    blk.mlp_hc = _FakeWR()
++    blk.alt_mlp_norm = None
++    params2 = {}
++    with pytest.raises(RuntimeError, match = "mlp boom"):
++        blk.forward(x.clone(), params2)
++    assert "moe_defer_shared" not in params2
++    assert "moe_shared_out" not in params2
++
+diff --git a/tests/moe_cpu/test_moe_split_safety.py b/tests/moe_cpu/test_moe_split_safety.py
+new file mode 100644
+index 00000000..188e671d
+--- /dev/null
++++ b/tests/moe_cpu/test_moe_split_safety.py
+@@ -0,0 +1,301 @@
++"""
++Phase 0 safety tests for the CPU MoE split handoff ring, fused flag waits, discard lifecycle,
++real elapsed-time timeout / poisoning, and CUDA/HIP graph capture rejection.
++"""
++import time
++from multiprocessing import shared_memory
++import numpy as np
++import pytest
++import torch
++
++from exllamav3.ext import exllamav3_ext as ext
++from exllamav3.model.model_tp_cuda import (
++    cuda_host_register,
++    cuda_host_unregister,
++    cuda_host_get_device_pointer,
++    CUDA_HOST_REGISTER_PORTABLE,
++    CUDA_HOST_REGISTER_MAPPED,
++)
++from exllamav3.model.moe_cpu_host import (
++    MOE_CTRL_SIZE,
++    MOE_MAX_SLOTS,
++    MOE_SLOT_FLAGS_OFFSET,
++    MoeCpuHost,
++    _align64,
++)
++from exllamav3.util.backend import MOE_MEMOPS
++
++pytestmark = pytest.mark.moe_cpu
++
++
++class _RingFixture:
++    """Minimal registered shared-memory handoff region matching moe_handoff.h layout."""
++    def __init__(self, num_slots = 4, cap_rows = 8, hi = 64, ho = 64, topk = 4):
++        off_x = 0
++        off_sel = _align64(off_x + cap_rows * hi * 2)
++        off_w = _align64(off_sel + cap_rows * topk * 4)
++        off_out = _align64(off_w + cap_rows * topk * 2)
++        slot_size = _align64(off_out + cap_rows * ho * 4)
++        size = MOE_CTRL_SIZE + num_slots * slot_size
++        self.shm = shared_memory.SharedMemory(create = True, size = size)
++        buf = np.frombuffer(self.shm.buf, dtype = np.uint8)
++        buf[:] = 0
++        self.base_ptr = buf.ctypes.data
++        cuda_host_register(self.base_ptr, size, CUDA_HOST_REGISTER_PORTABLE | CUDA_HOST_REGISTER_MAPPED)
++        self.gpu_base_ptr = cuda_host_get_device_pointer(self.base_ptr)
++        self.u32 = np.frombuffer(self.shm.buf, dtype = np.uint32)
++        self.num_slots = num_slots
++        self.cap_rows = cap_rows
++        self.hi = hi
++        self.ho = ho
++        self.topk = topk
++        self.slots = []
++        for s in range(num_slots):
++            sbase = MOE_CTRL_SIZE + s * slot_size
++            gpu_data = self.gpu_base_ptr + sbase
++            self.slots.append(dict(
++                x = torch.frombuffer(self.shm.buf, dtype = torch.half, count = cap_rows * hi, offset = sbase + off_x).view(cap_rows, hi),
++                sel = torch.frombuffer(self.shm.buf, dtype = torch.int32, count = cap_rows * topk, offset = sbase + off_sel).view(cap_rows, topk),
++                w = torch.frombuffer(self.shm.buf, dtype = torch.half, count = cap_rows * topk, offset = sbase + off_w).view(cap_rows, topk),
++                out = torch.frombuffer(self.shm.buf, dtype = torch.float, count = cap_rows * ho, offset = sbase + off_out).view(cap_rows, ho),
++                x_dev = gpu_data + off_x,
++                sel_dev = gpu_data + off_sel,
++                w_dev = gpu_data + off_w,
++                out_dev = gpu_data + off_out,
++                data_ready = self.gpu_base_ptr + MOE_SLOT_FLAGS_OFFSET + s * 64,
++                done = self.gpu_base_ptr + MOE_SLOT_FLAGS_OFFSET + 64 * MOE_MAX_SLOTS + s * 64,
++                consumed = self.gpu_base_ptr + MOE_SLOT_FLAGS_OFFSET + 2 * 64 * MOE_MAX_SLOTS + s * 64,
++            ))
++
++    @property
++    def abort_dev(self):
++        return self.gpu_base_ptr + 128
++
++    @property
++    def abort_val(self):
++        return int(self.u32[32])
++
++    def flag_u64(self, bank: int, slot: int) -> int:
++        off = MOE_SLOT_FLAGS_OFFSET + bank * 64 * MOE_MAX_SLOTS + slot * 64
++        return int(self.u32[off // 4 : off // 4 + 2].view(np.uint64)[0])
++
++    def set_flag(self, bank: int, slot: int, val: int):
++        off = MOE_SLOT_FLAGS_OFFSET + bank * 64 * MOE_MAX_SLOTS + slot * 64
++        if torch.version.hip:
++            self.u32[off // 4 : off // 4 + 2].view(np.uint64)[0] = val
++        else:
++            self.u32[off // 4] = val & 0xFFFFFFFF
++
++    def close(self):
++        if self.shm is None:
++            return
++        try:
++            cuda_host_unregister(self.base_ptr)
++        except Exception:
++            pass
++        self.slots = None
++        self.u32 = None
++        import gc
++        gc.collect()
++        try:
++            self.shm.close()
++            self.shm.unlink()
++        except Exception:
++            pass
++        self.shm = None
++
++
++@pytest.fixture
++def ring():
++    r = _RingFixture()
++    try:
++        yield r
++    finally:
++        r.close()
++
++
++def _make_fake_host(ring: _RingFixture, device):
++    """Lightweight MoeCpuHost shell bound to `ring` without spawning a child worker."""
++    h = MoeCpuHost.__new__(MoeCpuHost)
++    h.started = True
++    h._poisoned = False
++    h._poison_reason = None
++    h.proc = None
++    h.shm = ring.shm
++    h.base_ptr = ring.base_ptr
++    h.gpu_base_ptr = ring.gpu_base_ptr
++    h.v_abort = ring.u32[32:33]
++    h.v_jobs_tail = ring.u32[64:65]
++    h.v_jobs_head = ring.u32[80:81]
++    h.v_pass_wake = ring.u32[16:17]
++    h.slots = ring.slots
++    h.num_slots = ring.num_slots
++    h.cap_rows = ring.cap_rows
++    h.seq = 0
++    h.wseq = 0
++    h.next_slot = 0
++    h.slot_last_seq = [0] * MOE_MAX_SLOTS
++    h.dev_count = {}
++    h.specs = [dict(hi = ring.hi, ho = ring.ho, topk = ring.topk)]
++    return h
++
++
++def test_fused_collect_timeout_does_not_corrupt_output_or_publish_consumed(device, ring):
++    """With an unsatisfied done flag and real elapsed-time deadline, fused collect times out,
++    sets abort=1, leaves final_out completely untouched (no stale h_out added), and never
++    publishes consumed."""
++    orig_timeout = ext.exl3_moe_get_wait_timeout_ns()
++    ext.exl3_moe_cpu_set_memops(False)
++    ext.exl3_moe_set_wait_timeout_ns(60_000_000)  # 60 ms
++    try:
++        slot = ring.slots[0]
++        slot["out"].fill_(777.0)  # stale host payload that MUST NOT be added
++        dev_count = torch.tensor([1, 0, 0, 0], dtype = torch.int32, device = device)
++        final_out = torch.full((2, ring.ho), 1.5, dtype = torch.float, device = device)
++
++        t0 = time.monotonic()
++        ext.exl3_moe_split_collect_fused(
++            final_out, slot["out_dev"], dev_count, 0, ring.ho,
++            slot["done"], 1, slot["consumed"], ring.abort_dev,
++        )
++        torch.cuda.synchronize(device)
++        elapsed_ms = (time.monotonic() - t0) * 1000.0
++
++        assert elapsed_ms >= 40.0, f"timeout returned too early ({elapsed_ms:.1f} ms); real clock broken?"
++        assert ring.abort_val == 1, "abort flag not set on collect timeout"
++        assert torch.equal(final_out, torch.full_like(final_out, 1.5)), "stale host output was added on timeout"
++        assert ring.flag_u64(2, 0) == 0, "consumed flag must not be published after timeout"
++    finally:
++        ext.exl3_moe_set_wait_timeout_ns(orig_timeout)
++        ext.exl3_moe_cpu_set_memops(MOE_MEMOPS)
++
++
++def test_poison_unblock_prevents_stale_collect_and_rejects_future_issue(device, ring):
++    """exl3_moe_host_poison_unblock publishes abort=1 BEFORE unblocking flags, so collect skips
++    reading stale h_out and subsequent issue is rejected without touching ring state."""
++    ext.exl3_moe_cpu_set_memops(False)
++    try:
++        slot = ring.slots[0]
++        slot["out"].fill_(999.0)
++        dev_count = torch.tensor([1, 0, 0, 0], dtype = torch.int32, device = device)
++        final_out = torch.full((2, ring.ho), 3.25, dtype = torch.float, device = device)
++
++        # Simulate watchdog poisoning while slot is pending
++        ext.exl3_moe_host_poison_unblock(ring.base_ptr, 1, 1)
++        assert ring.abort_val == 1
++
++        ext.exl3_moe_split_collect_fused(
++            final_out, slot["out_dev"], dev_count, 0, ring.ho,
++            slot["done"], 1, slot["consumed"], ring.abort_dev,
++        )
++        torch.cuda.synchronize(device)
++        assert torch.equal(final_out, torch.full_like(final_out, 3.25)), "stale output added after poison"
++
++        # Subsequent issue_fused must reject immediately without touching jobs_tail or staging
++        slot["sel"].fill_(-42)
++        sel = torch.zeros((2, ring.topk), dtype = torch.long, device = device)
++        y = torch.ones((2, ring.hi), dtype = torch.half, device = device)
++        w = torch.ones((2, ring.topk), dtype = torch.half, device = device)
++        tail_before = int(ring.u32[64])
++        with pytest.raises(RuntimeError, match = "aborted|poisoned"):
++            ext.exl3_moe_split_issue_fused(
++                ring.base_ptr, 2, 0, 2, ring.topk, 0, 1,
++                sel.view(-1), None, None, y, w,
++                slot["sel_dev"], slot["x_dev"], slot["w_dev"], dev_count, ring.hi, 0,
++                slot["data_ready"], slot["consumed"], ring.abort_dev,
++            )
++        assert int(ring.u32[64]) == tail_before
++        assert int(slot["sel"][0, 0].item()) == -42
++    finally:
++        ext.exl3_moe_cpu_set_memops(MOE_MEMOPS)
++
++
++def test_discard_allows_slot_wraparound_without_hang(device, ring):
++    """Discarding issued fused and copy handles publishes consumed after done, allowing the ring
++    to wrap around cleanly many times without stalling."""
++    ext.exl3_moe_cpu_set_memops(False)
++    try:
++        host = _make_fake_host(ring, device)
++        sel = torch.full((2, ring.topk), 10, dtype = torch.long, device = device)
++        y = torch.randn((2, ring.hi), dtype = torch.half, device = device)
++        w = torch.ones((2, ring.topk), dtype = torch.half, device = device)
++
++        # Wrap 3x past num_slots: every alternate job is discarded (simulating mixer exception)
++        for step in range(ring.num_slots * 3 + 2):
++            handle = host.submit_issue_fused(0, y, sel, w, None, None, 0)
++            assert handle is not None
++            seq, slot_idx = handle[0], handle[1]
++            # Fake worker completing the job
++            ring.u32[80] = int(ring.u32[64])  # advance jobs_head
++            ring.set_flag(1, slot_idx, seq)   # publish done
++            if step % 2 == 0:
++                host.submit_discard_fused(handle)
++                # Idempotent second discard must be a no-op
++                host.submit_discard_fused(handle)
++            else:
++                out = torch.zeros((2, ring.ho), dtype = torch.float, device = device)
++                host.submit_collect_fused(handle, out)
++            torch.cuda.synchronize(device)
++            assert ring.abort_val == 0
++            assert ring.flag_u64(2, slot_idx) == seq
++    finally:
++        ext.exl3_moe_cpu_set_memops(MOE_MEMOPS)
++
++
++def test_discard_failure_poisons_host(device, ring, monkeypatch):
++    """If GPU context fails during discard, MoeCpuHost poisons itself and rejects future work."""
++    host = _make_fake_host(ring, device)
++    sel = torch.full((2, ring.topk), 10, dtype = torch.long, device = device)
++    y = torch.randn((2, ring.hi), dtype = torch.half, device = device)
++    w = torch.ones((2, ring.topk), dtype = torch.half, device = device)
++
++    handle = host.submit_issue_fused(0, y, sel, w, None, None, 0)
++    monkeypatch.setattr(ext, "exl3_moe_split_discard", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("GPU lost")))
++    host.submit_discard_fused(handle)
++
++    assert host._poisoned
++    assert ring.abort_val == 1
++    with pytest.raises(RuntimeError, match = "poisoned"):
++        host.begin_pass()
++    with pytest.raises(RuntimeError, match = "poisoned"):
++        host.submit_issue_fused(0, y, sel, w, None, None, 0)
++
++
++def test_graph_capture_rejected_on_cpu_split_handoff(device, ring):
++    """Capturing a CUDA/HIP graph around CPU split handoff calls must fail fast without
++    advancing jobs_tail or host slot state."""
++    host = _make_fake_host(ring, device)
++    sel = torch.full((2, ring.topk), 10, dtype = torch.long, device = device)
++    y = torch.randn((2, ring.hi), dtype = torch.half, device = device)
++    w = torch.ones((2, ring.topk), dtype = torch.half, device = device)
++
++    # Warm default allocator before graph capture
++    _ = torch.empty((1,), device = device)
++    torch.cuda.synchronize(device)
++
++    tail_before = int(ring.u32[64])
++    seq_before = host.seq
++    slot_before = host.next_slot
++
++    g = torch.cuda.CUDAGraph()
++    s = torch.cuda.Stream(device = device)
++    with torch.cuda.stream(s):
++        g.capture_begin()
++        try:
++            with pytest.raises(RuntimeError, match = "captured inside a CUDA/HIP graph"):
++                host.submit_issue_fused(0, y, sel, w, None, None, 0)
++            with pytest.raises(RuntimeError, match = "captured inside a CUDA/HIP graph"):
++                ext.exl3_moe_flag_write(ring.slots[0]["data_ready"], 1)
++            with pytest.raises(RuntimeError, match = "captured inside a CUDA/HIP graph"):
++                ext.exl3_moe_flag_wait(ring.slots[0]["done"], 1, ring.abort_dev)
++            with pytest.raises(RuntimeError, match = "captured inside a CUDA/HIP graph"):
++                ext.exl3_moe_split_discard(ring.slots[0]["done"], 1, ring.slots[0]["consumed"], ring.abort_dev)
++        finally:
++            try:
++                g.capture_end()
++            except Exception:
++                pass
++    torch.cuda.synchronize(device)
++    assert int(ring.u32[64]) == tail_before
++    assert host.seq == seq_before
++    assert host.next_slot == slot_before

@@ -1,0 +1,719 @@
+From 255886efa2c630994ea83ef117794719b294ef97 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:20:52 +0530
+Subject: [PATCH 07/28] WideResidual: fused site kernel (deferred write + reads
+ + RMSNorm in one launch)
+
+NemoChonk's 3-stream Wide Residual ran each site as a chain of small eager
+torch ops on the (rows, 3, hidden) fp32 streams: mul + sum per read, an
+ext.rms_norm per normed read, and mul + mul_ + add_ per write. A Shortcut MoE
+block issued about 15 of these launches and spent about 61 us of GPU time on
+them (about 4.7 us per launch on gfx1201), about 2.1 ms per decode step over
+the 40 blocks, on a path where the host already runs milliseconds ahead of
+the GPU.
+
+ext.wr_site (norm.cu) does a site in one launch: an optional pending write
+(the previous site's apply_, deferred through params["hc_pending"] with a
+WideResidual tag), then up to two reads, each into an RMSNorm (same code and
+thread mapping as rms_norm_kernel) or a raw fp32 store. Products and sums are
+rounded separately and associated like the eager ops, so the result is
+bit-identical. TransformerBlock reads the mixer input and the Shortcut MoE's
+pre-attention input in one paired call (WideResidual.mix_norm_pair), so a MoE
+block runs 2 launches instead of about 15. hc_flush runs a lone deferred
+write. EXL3_WR_FUSED=0 restores the eager ops.
+
+Microbenchmark (gfx1201, hidden 3072): 61 -> 9 us GPU and 30 -> 2.4 us host
+per MoE block. NemoChonk SC2.60bpw NO_DRAFT, SPLIT=368, static placement:
+74.1 -> 83.0 tok/s on top of the early CPU issue. Greedy output identical to
+the baseline except one near-tie position, where the baseline also flips
+between its own runs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ exllamav3/exllamav3_ext/bindings.cpp          |   1 +
+ exllamav3/exllamav3_ext/norm.cu               | 244 ++++++++++++++++++
+ exllamav3/exllamav3_ext/norm.cuh              |  21 ++
+ exllamav3/modules/hyperconnections.py         | 115 ++++++++-
+ exllamav3/modules/transformer.py              |  31 ++-
+ .../kernels/hyperconnections/test_wr_site.py  | 142 ++++++++++
+ 6 files changed, 544 insertions(+), 10 deletions(-)
+ create mode 100644 tests/kernels/hyperconnections/test_wr_site.py
+
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 90485dfc..a544e31d 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -120,6 +120,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+         py::arg("constant_bias"), py::arg("constant_scale"), py::arg("span_heads"),
+         py::arg("add_residual"), py::arg("w_groups") = 1);
+     m.def("rms_norm_res_in", &rms_norm_res_in, "rms_norm_res_in");
++    m.def("wr_site", &wr_site, "wr_site");
+     m.def("gated_rms_norm", &gated_rms_norm, "gated_rms_norm");
+     m.def("softcap", &softcap, "softcap");
+     m.def("sparse_head_argmax", &sparse_head_argmax, "sparse_head_argmax",
+diff --git a/exllamav3/exllamav3_ext/norm.cu b/exllamav3/exllamav3_ext/norm.cu
+index de96b5aa..ab8e16bb 100644
+--- a/exllamav3/exllamav3_ext/norm.cu
++++ b/exllamav3/exllamav3_ext/norm.cu
+@@ -764,3 +764,247 @@ void gated_rms_norm
+ {
+     gated_rms_norm_gr(x, w, y, g, epsilon, constant_bias, nullptr, w_groups, gate_first, gate_act);
+ }
++
++
++// ---- Wide Residual site (NemoChonk / Mistral 5 static multi-stream residual) ---------------------
++//
++// One launch per residual site, replacing the eager chain of up to ~15 small kernels a block runs on its
++// (rows, H, dim) fp32 streams:
++//   1. optional pending write (the previous site's apply_, deferred into this call):
++//        x[h] = gamma[h] * x[h] + w[h] * y
++//   2. up to two reads, each   s = sum_h alpha[h] * x[h]
++//      followed either by an RMSNorm (same code and thread mapping as rms_norm_kernel's single-pass path,
++//      so the normalized output is identical to rms_norm on s) into a half output, or a raw fp32 store
++// The products and sums are rounded separately (__fmul_rn / __fadd_rn, no FMA contraction) and associated
++// like the eager torch ops ((x * alpha).sum(dim = 2), x.mul_(gamma).add_(w * y)), so the fused site is
++// bit-identical to the unfused one.
++
++#define WR_MAX_H 4
++
++struct WRRead
++{
++    float alpha[WR_MAX_H];
++    const void* w;          // norm weight (half or bfloat16), nullptr = unweighted
++    void* out;              // half (normed) or float (raw)
++    float epsilon;
++    float constant_bias;
++    float constant_scale;
++    int norm;               // 1: RMSNorm -> half, 0: raw sum -> float
++};
++
++template <int H, typename y_t, typename w_t>
++__global__ __launch_bounds__(NUM_THREADS)
++void wr_site_kernel
++(
++    float* __restrict__ x,
++    const y_t* __restrict__ y,
++    const float* __restrict__ wg,       // [w[0..H), gamma[0..H)], nullptr = no pending write
++    const WRRead rd0,
++    const WRRead rd1,
++    const int num_reads,
++    const int dim
++)
++{
++    int t = threadIdx.x;
++    int warp_id = threadIdx.x / 32;
++    int lane_id = threadIdx.x % 32;
++    int row = blockIdx.x;
++    int columns = dim / 4;
++    bool active = t < columns;
++
++    float4 xs[H];
++    if (active)
++    {
++        #pragma unroll
++        for (int h = 0; h < H; ++h)
++            read_float4(xs[h], ((const float4*) (x + ((size_t) row * H + h) * dim)) + t);
++
++        if (wg)
++        {
++            float4 y4;
++            if constexpr (std::is_same_v<y_t, half>) read_half4<false>(y4, ((const half4*) (y + (size_t) row * dim)) + t);
++            else read_float4(y4, ((const float4*) (y + (size_t) row * dim)) + t);
++            #pragma unroll
++            for (int h = 0; h < H; ++h)
++            {
++                float wh = wg[h];
++                float gh = wg[H + h];
++                xs[h].x = __fadd_rn(__fmul_rn(xs[h].x, gh), __fmul_rn(wh, y4.x));
++                xs[h].y = __fadd_rn(__fmul_rn(xs[h].y, gh), __fmul_rn(wh, y4.y));
++                xs[h].z = __fadd_rn(__fmul_rn(xs[h].z, gh), __fmul_rn(wh, y4.z));
++                xs[h].w = __fadd_rn(__fmul_rn(xs[h].w, gh), __fmul_rn(wh, y4.w));
++                write_float4(xs[h], ((float4*) (x + ((size_t) row * H + h) * dim)) + t);
++            }
++        }
++    }
++
++    for (int i = 0; i < num_reads; ++i)
++    {
++        const WRRead& rd = i == 0 ? rd0 : rd1;
++        float4 s = {};
++        if (active)
++        {
++            s.x = __fmul_rn(xs[0].x, rd.alpha[0]);
++            s.y = __fmul_rn(xs[0].y, rd.alpha[0]);
++            s.z = __fmul_rn(xs[0].z, rd.alpha[0]);
++            s.w = __fmul_rn(xs[0].w, rd.alpha[0]);
++            #pragma unroll
++            for (int h = 1; h < H; ++h)
++            {
++                s.x = __fadd_rn(s.x, __fmul_rn(xs[h].x, rd.alpha[h]));
++                s.y = __fadd_rn(s.y, __fmul_rn(xs[h].y, rd.alpha[h]));
++                s.z = __fadd_rn(s.z, __fmul_rn(xs[h].z, rd.alpha[h]));
++                s.w = __fadd_rn(s.w, __fmul_rn(xs[h].w, rd.alpha[h]));
++            }
++        }
++
++        if (rd.norm)
++        {
++            float sum = active ? sum_sq4(0.0f, s) : 0.0f;
++            if (i > 0) __syncthreads();  // reduce_dyn's shared partials are reused
++            sum = reduce_dyn(sum, warp_id, lane_id);
++            float rmf = rsqrtf(sum / (float) dim + rd.epsilon) * rd.constant_scale;
++            if (active)
++            {
++                if (rd.w)
++                {
++                    float4 w4;
++                    if constexpr (std::is_same_v<w_t, bfloat16>) read_bfloat164(w4, ((const bfloat164*) rd.w) + t);
++                    else read_half4<false>(w4, ((const half4*) rd.w) + t);
++                    if (rd.constant_bias != 0.0f)
++                    {
++                        w4.x += rd.constant_bias;
++                        w4.y += rd.constant_bias;
++                        w4.z += rd.constant_bias;
++                        w4.w += rd.constant_bias;
++                    }
++                    apply4(s, w4, rmf);
++                }
++                else
++                {
++                    apply4_nw(s, rmf);
++                }
++                write_half4(s, ((half4*) rd.out) + (size_t) row * columns + t);
++            }
++        }
++        else if (active)
++        {
++            write_float4(s, ((float4*) rd.out) + (size_t) row * columns + t);
++        }
++    }
++}
++
++static WRRead wr_make_read
++(
++    const c10::optional<at::Tensor>& alpha,
++    const c10::optional<at::Tensor>& w,
++    const c10::optional<at::Tensor>& out,
++    float epsilon,
++    float constant_bias,
++    float constant_scale,
++    bool norm,
++    int H,
++    int rows,
++    int dim,
++    at::ScalarType& tw
++)
++{
++    WRRead rd = {};
++    if (!alpha.has_value()) return rd;
++    TORCH_CHECK(out.has_value(), "wr_site: read without an output tensor");
++    // Read weights come from host memory (precomputed at load): no device sync per launch
++    TORCH_CHECK(alpha->device().is_cpu() && alpha->scalar_type() == at::kFloat && alpha->numel() == H && alpha->is_contiguous(),
++                "wr_site: alpha must be a contiguous float32 CPU tensor of H elements");
++    const float* ap = alpha->data_ptr<float>();
++    for (int h = 0; h < H; ++h) rd.alpha[h] = ap[h];
++    TORCH_CHECK(out->is_contiguous() && out->numel() == (int64_t) rows * dim, "wr_site: bad output shape");
++    TORCH_CHECK(out->scalar_type() == (norm ? at::kHalf : at::kFloat), "wr_site: output must be half (norm) or float (raw)");
++    rd.out = out->data_ptr();
++    rd.w = nullptr;
++    if (w.has_value())
++    {
++        TORCH_CHECK(w->is_contiguous() && w->numel() == dim, "wr_site: norm weight must have dim elements");
++        TORCH_CHECK(w->scalar_type() == at::kHalf || w->scalar_type() == at::kBFloat16, "wr_site: norm weight must be half or bfloat16");
++        tw = w->scalar_type();
++        rd.w = w->data_ptr();
++    }
++    rd.epsilon = epsilon;
++    rd.constant_bias = constant_bias;
++    rd.constant_scale = constant_scale;
++    rd.norm = norm ? 1 : 0;
++    return rd;
++}
++
++void wr_site
++(
++    at::Tensor x,
++    const c10::optional<at::Tensor>& y,
++    const c10::optional<at::Tensor>& wg,
++    const c10::optional<at::Tensor>& alpha0,
++    const c10::optional<at::Tensor>& w0,
++    const c10::optional<at::Tensor>& out0,
++    float epsilon0,
++    float constant_bias0,
++    float constant_scale0,
++    bool norm0,
++    const c10::optional<at::Tensor>& alpha1,
++    const c10::optional<at::Tensor>& w1,
++    const c10::optional<at::Tensor>& out1,
++    float epsilon1,
++    float constant_bias1,
++    float constant_scale1,
++    bool norm1
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(x.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    TORCH_CHECK(x.scalar_type() == at::kFloat && x.is_contiguous() && x.dim() == 3, "wr_site: x must be contiguous float32 (rows, H, dim)");
++    int rows = x.size(0);
++    int H = x.size(1);
++    int dim = x.size(2);
++    TORCH_CHECK(H >= 1 && H <= WR_MAX_H, "wr_site: unsupported stream count");
++    TORCH_CHECK(dim % 4 == 0 && dim / 4 <= NUM_THREADS, "wr_site: dim must be a multiple of 4, at most 4 * NUM_THREADS");
++    TORCH_CHECK(y.has_value() == wg.has_value(), "wr_site: y and wg go together");
++    TORCH_CHECK(!alpha1.has_value() || alpha0.has_value(), "wr_site: read 1 without read 0");
++
++    at::ScalarType ty = at::kFloat;
++    if (y.has_value())
++    {
++        TORCH_CHECK(y->is_contiguous() && y->numel() == (int64_t) rows * dim, "wr_site: bad pending output shape");
++        ty = y->scalar_type();
++        TORCH_CHECK(ty == at::kFloat || ty == at::kHalf, "wr_site: pending output must be float or half");
++        TORCH_CHECK(wg->scalar_type() == at::kFloat && wg->is_contiguous() && wg->numel() == 2 * H, "wr_site: wg must be float32 (2 * H)");
++        TORCH_CHECK(wg->device() == x.device(), "wr_site: wg on the wrong device");
++    }
++
++    at::ScalarType tw0 = at::kHalf, tw1 = at::kHalf;
++    WRRead rd0 = wr_make_read(alpha0, w0, out0, epsilon0, constant_bias0, constant_scale0, norm0, H, rows, dim, tw0);
++    WRRead rd1 = wr_make_read(alpha1, w1, out1, epsilon1, constant_bias1, constant_scale1, norm1, H, rows, dim, tw1);
++    if (alpha0.has_value() && alpha1.has_value() && w0.has_value() && w1.has_value())
++        TORCH_CHECK(tw0 == tw1, "wr_site: both norm weights must have the same dtype");
++    at::ScalarType tw = (alpha1.has_value() && w1.has_value()) ? tw1 : tw0;
++    int num_reads = alpha1.has_value() ? 2 : (alpha0.has_value() ? 1 : 0);
++    if (!rows) return;
++
++    int threads = MIN(NUM_THREADS, CEIL_DIVIDE(dim / 4, 32) * 32);
++    const void* y_ptr = y.has_value() ? y->data_ptr() : nullptr;
++    const float* wg_ptr = wg.has_value() ? (const float*) wg->data_ptr() : nullptr;
++
++    #define __(_H, _ty, __ty, _tw, __tw)                                                            \
++    if (H == _H && ty == at::_ty && tw == at::_tw)                                                  \
++    {                                                                                               \
++        wr_site_kernel<_H, __ty, __tw><<<rows, threads, 0, stream>>>                                \
++            ((float*) x.data_ptr(), (const __ty*) y_ptr, wg_ptr, rd0, rd1, num_reads, dim);         \
++    }
++         __(3, kFloat, float, kHalf,     half)
++    else __(3, kHalf,  half,  kHalf,     half)
++    else __(3, kFloat, float, kBFloat16, bfloat16)
++    else __(3, kHalf,  half,  kBFloat16, bfloat16)
++    else __(2, kFloat, float, kHalf,     half)
++    else __(2, kHalf,  half,  kHalf,     half)
++    else __(4, kFloat, float, kHalf,     half)
++    else __(4, kHalf,  half,  kHalf,     half)
++    else TORCH_CHECK(false, "wr_site: unsupported stream count / dtype combination");
++    #undef __
++}
+diff --git a/exllamav3/exllamav3_ext/norm.cuh b/exllamav3/exllamav3_ext/norm.cuh
+index 1833dd1e..7296ef2e 100644
+--- a/exllamav3/exllamav3_ext/norm.cuh
++++ b/exllamav3/exllamav3_ext/norm.cuh
+@@ -77,3 +77,24 @@ void rms_norm_gr
+     bool span_heads,
+     Graph* graph
+ );
++
++void wr_site
++(
++    at::Tensor x,
++    const c10::optional<at::Tensor>& y,
++    const c10::optional<at::Tensor>& wg,
++    const c10::optional<at::Tensor>& alpha0,
++    const c10::optional<at::Tensor>& w0,
++    const c10::optional<at::Tensor>& out0,
++    float epsilon0,
++    float constant_bias0,
++    float constant_scale0,
++    bool norm0,
++    const c10::optional<at::Tensor>& alpha1,
++    const c10::optional<at::Tensor>& w1,
++    const c10::optional<at::Tensor>& out1,
++    float epsilon1,
++    float constant_bias1,
++    float constant_scale1,
++    bool norm1
++);
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index 32a69102..a1a6735b 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -33,6 +33,13 @@ _hc_fold = HC_FOLD
+ _HC_FOLD_MAX_R = HC_FOLD_MAX_R
+ 
+ 
++# WideResidual sites run through the fused ext.wr_site kernel (deferred write folded into the next read,
++# read + RMSNorm in one launch, bit-identical to the eager chain); EXL3_WR_FUSED=0 restores the torch ops
++_wr_fused = os.environ.get("EXL3_WR_FUSED", "1") != "0" and hasattr(ext, "wr_site")
++
++# Tag of a deferred WideResidual write in params["hc_pending"]: (streams, y, None, None, (_WR_PENDING, wg))
++_WR_PENDING = "wide_residual"
++
+ _hc_mismatch_warned = False
+ 
+ 
+@@ -59,7 +66,12 @@ def hc_flush(params: dict):
+     """Run a deferred HyperConnection/GatedResidual apply_ (held in params["hc_pending"]) before
+     anything other than the next site's mix reads its streams"""
+     p = params.pop("hc_pending", None)
+-    if p is not None:
++    if p is not None and len(p) == 5 and p[4][0] == _WR_PENDING:
++        x, y, _, _, (_, wg) = p
++        b, s, H, D = x.shape
++        ext.wr_site(x.view(b * s, H, D), y.view(b * s, D), wg,
++                    None, None, None, 0.0, 0.0, 1.0, False, None, None, None, 0.0, 0.0, 1.0, False)
++    elif p is not None:
+         x, y, post, comb = p
+         b, s, H, D = x.shape
+         R = b * s
+@@ -1227,19 +1239,96 @@ class WideResidual(Module):
+         self.write_logit = None
+         self.retention_logit = None
+         self._alpha = None
++        self._alpha_host = None
+         self._w = None
+         self._gamma = None
++        self._wg = None
+ 
+     def _tensor_names(self):
+         return [k for k in (self.key_read, self.key_write, self.key_retention) if k is not None]
+ 
+     def _precompute(self):
+         self._alpha = torch.sigmoid(self.read_logit.float()).view(1, 1, self.hc_mult, 1).contiguous()
++        # Host copy of the read weights for the fused kernel (passed by value, no sync per launch)
++        self._alpha_host = self._alpha.view(-1).cpu().contiguous()
++        self._wg = None
+         if self.use_write:
+             self._w = (2.0 * torch.sigmoid(self.write_logit.float())).view(1, 1, self.hc_mult, 1).contiguous()
+             self._gamma = (
+                 1.0 - self.max_forget * torch.sigmoid(-self.retention_logit.float())
+             ).view(1, 1, self.hc_mult, 1).contiguous()
++            self._wg = torch.cat([self._w.view(-1), self._gamma.view(-1)]).contiguous()
++
++    # ---- fused sites (ext.wr_site) ----------------------------------------------------------------
++
++    def _fused_ok(self, streams: torch.Tensor) -> bool:
++        return (
++            _wr_fused and streams.dim() == 4 and streams.dtype == torch.float and streams.is_contiguous() and
++            streams.shape[2] == self.hc_mult and 2 <= self.hc_mult <= 4 and
++            streams.shape[3] % 4 == 0 and streams.shape[3] <= 4096 and streams.device.type == "cuda"
++        )
++
++    @staticmethod
++    def _norm_args(norm, params: dict, D: int):
++        """(weight, eps, constant_bias, constant_scale) when the RMSNorm can run inside wr_site, else None"""
++        if not (
++            isinstance(norm, RMSNorm) and not norm.span_heads and norm.groups == 1 and
++            not norm.skip_mm_embeddings and norm.key not in params.get("export_state_norm_keys", ()) and
++            (norm.weight is None or (norm.weight.numel() == D and norm.weight.dtype in (torch.half, torch.bfloat16) and
++                                     norm.weight.is_contiguous()))
++        ):
++            return None
++        return norm.weight, norm.rms_norm_eps, norm.constant_bias, norm.constant_scale
++
++    @staticmethod
++    def _take_pending(params: dict, streams: torch.Tensor):
++        """The deferred write a fused read can fold in: (y, wg) when params["hc_pending"] is a WideResidual
++        write to these very streams, else flushes whatever is pending and returns (None, None)"""
++        pend = params.get("hc_pending")
++        if pend is None:
++            return None, None
++        if len(pend) == 5 and pend[4][0] == _WR_PENDING and pend[0].data_ptr() == streams.data_ptr() \
++                and pend[0].shape == streams.shape:
++            params.pop("hc_pending")
++            return pend[1], pend[4][1]
++        hc_flush(params)
++        return None, None
++
++    def fused_read(self, streams: torch.Tensor, params: dict, norm = None, second = None):
++        """
++        One wr_site launch: fold in a deferred write to these streams, then read them through this
++        reader (and optionally a second reader, (WideResidual, norm)), each followed by its RMSNorm into a
++        half tensor, or as the raw fp32 mix without a norm. Returns the outputs (a tuple when second is
++        given) or None when the fused kernel does not apply, before touching anything.
++        """
++        if not self._fused_ok(streams):
++            return None
++        b, s, H, D = streams.shape
++        reads = [(self, norm)] + ([second] if second is not None else [])
++        args = []
++        for hc, nm in reads:
++            if not isinstance(hc, WideResidual) or hc.hc_mult != H or hc._alpha_host is None:
++                return None
++            na = None
++            if nm is not None:
++                na = self._norm_args(nm, params, D)
++                if na is None:
++                    return None
++            args.append((hc, na))
++        y, wg = self._take_pending(params, streams)
++        outs = []
++        call = [streams.view(b * s, H, D), y.view(b * s, D) if y is not None else None, wg]
++        for hc, na in args:
++            out = torch.empty((b, s, D), dtype = torch.half if na is not None else torch.float, device = streams.device)
++            outs.append(out)
++            if na is not None:
++                call += [hc._alpha_host, na[0], out.view(b * s, D), na[1], na[2], na[3], True]
++            else:
++                call += [hc._alpha_host, None, out.view(b * s, D), 0.0, 0.0, 1.0, False]
++        if len(args) == 1:
++            call += [None, None, None, 0.0, 0.0, 1.0, False]
++        ext.wr_site(*call)
++        return tuple(outs) if second is not None else outs[0]
+ 
+     @override
+     def load(self, device: torch.device, **kwargs):
+@@ -1256,6 +1345,7 @@ class WideResidual(Module):
+         super().unload()
+         self.read_logit = self.write_logit = self.retention_logit = None
+         self._alpha = self._w = self._gamma = None
++        self._alpha_host = self._wg = None
+ 
+     @override
+     def get_tensors(self):
+@@ -1285,11 +1375,22 @@ class WideResidual(Module):
+         return []
+ 
+     def mix_norm(self, streams: torch.Tensor, params: dict, norm):
++        y = self.fused_read(streams, params, norm) if norm is not None else None
++        if y is not None:
++            return self._w, self._gamma, y, True
+         if "hc_pending" in params:
+             hc_flush(params)
+         y = (streams * self._alpha).sum(dim = 2)
+         return self._w, self._gamma, y, False
+ 
++    def mix_norm_pair(self, streams: torch.Tensor, params: dict, norm, alt, alt_norm):
++        """This site's read + norm and a second reader's (the Shortcut MoE's pre-attention read) in one
++        launch, or None when the fused kernel does not apply"""
++        r = self.fused_read(streams, params, norm, (alt, alt_norm)) if norm is not None and alt_norm is not None else None
++        if r is None:
++            return None
++        return self._w, self._gamma, r[0], r[1]
++
+     def apply_(
+         self,
+         x: torch.Tensor,
+@@ -1300,6 +1401,14 @@ class WideResidual(Module):
+     ):
+         if "hc_pending" in params:
+             hc_flush(params)
++        if (
++            post is self._w and comb is self._gamma and self._wg is not None and
++            "quant_preserve" not in params and "capture" not in params and self._fused_ok(x) and
++            y.dtype in (torch.float, torch.half) and y.is_contiguous() and y.numel() * self.hc_mult == x.numel()
++        ):
++            # Deferred into the next read of these streams (wr_site), or hc_flush
++            params["hc_pending"] = (x, y, None, None, (_WR_PENDING, self._wg))
++            return x
+         delta = post * y.float().unsqueeze(2)
+         if "quant_preserve" in params or "capture" in params:
+             return x * comb + delta
+@@ -1309,6 +1418,10 @@ class WideResidual(Module):
+     @override
+     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+         assert not self.use_write, "site-form WideResidual is consumed via mix_norm()/apply_()"
++        out = self.fused_read(x, params)
++        if out is not None:
++            dt = out_dtype or self.out_dtype
++            return out if dt is None else out.to(dt)
+         if "hc_pending" in params:
+             hc_flush(params)
+         out = (x * self._alpha).sum(dim = 2)
+diff --git a/exllamav3/modules/transformer.py b/exllamav3/modules/transformer.py
+index b4586cf1..0da3d5f9 100644
+--- a/exllamav3/modules/transformer.py
++++ b/exllamav3/modules/transformer.py
+@@ -201,24 +201,37 @@ class TransformerBlock(Module):
+         # decode-size CPU split job is routed and submitted before the mixer runs and the CPU worker
+         # computes concurrently with attention / GDP (BlockSparseMLP.can_issue_early)
+         alt_resid = None
+-        if (
++        want_alt = (
+             self.attn and self.mlp is not None and
+             (self.alt_mlp_hc is not None or self.alt_mlp_norm is not None) and
+-            not (params.get("prefill") and not export_state) and
+-            self.attn.device == self.device and
++            not (params.get("prefill") and not export_state)
++        )
++        # Both reads of the pre-attention streams (the mixer's input and the Shortcut MoE's) in one
++        # fused launch when the site supports it (WideResidual.mix_norm_pair), None otherwise
++        pair = None
++        if want_alt and self.attn_hc is not None and self.alt_mlp_hc is not None and hasattr(self.attn_hc, "mix_norm_pair"):
++            pair = self.attn_hc.mix_norm_pair(x, params, self.attn_norm, self.alt_mlp_hc, self.alt_mlp_norm)
++            if pair is not None:
++                alt_resid = pair[3]
++        if (
++            want_alt and self.attn.device == self.device and
+             hasattr(self.mlp, "can_issue_early") and
+             self.mlp.can_issue_early(x.shape[0] * x.shape[1], params)
+         ):
+-            r = self.alt_mlp_hc.forward(x, params) if self.alt_mlp_hc is not None else x
+-            alt_resid = (
+-                self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
+-                if self.alt_mlp_norm is not None else r.half()
+-            )
++            if alt_resid is None:
++                r = self.alt_mlp_hc.forward(x, params) if self.alt_mlp_hc is not None else x
++                alt_resid = (
++                    self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
++                    if self.alt_mlp_norm is not None else r.half()
++                )
+             self.mlp.issue_early(alt_resid, params)
+ 
+         if self.attn:
+             if self.attn_hc:
+-                hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
++                if pair is not None:
++                    hc_post, hc_comb, y, normed = pair[0], pair[1], pair[2], True
++                else:
++                    hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
+                 if self.attn_norm and not normed:
+                     # Normalize from the collapse's own precision (fp32 on the carry path, see
+                     # HyperConnection.mix_norm) rather than a half copy of it
+diff --git a/tests/kernels/hyperconnections/test_wr_site.py b/tests/kernels/hyperconnections/test_wr_site.py
+new file mode 100644
+index 00000000..757d918b
+--- /dev/null
++++ b/tests/kernels/hyperconnections/test_wr_site.py
+@@ -0,0 +1,142 @@
++"""
++ext.wr_site, the fused WideResidual (NemoChonk) site kernel, against the eager torch chain it replaces:
++the deferred write x.mul_(gamma).add_(w * y), the stream read (x * alpha).sum(dim = 2) and ext.rms_norm on
++the read. The fused kernel must be bit-identical, for every combination of pending write, one or two reads,
++normed (half) or raw (fp32) outputs, fp32 / fp16 sublayer outputs, and half / bfloat16 norm weights. The
++module-level wiring (deferred apply_, hc_flush, paired reads) is checked against EXL3_WR_FUSED off.
++"""
++import pytest
++import torch
++
++from exllamav3.ext import exllamav3_ext as ext
++import exllamav3.modules.hyperconnections as hcm
++from exllamav3.modules.hyperconnections import WideResidual, hc_flush
++
++pytestmark = pytest.mark.hyperconnections
++
++NONE_READ = (None, None, None, 0.0, 0.0, 1.0, False)
++
++
++def norm_ref(s, w, eps, cb, cs):
++    D = s.shape[-1]
++    o = torch.empty(s.shape, dtype = torch.half, device = s.device)
++    ext.rms_norm(s.reshape(-1, D).contiguous(), w, o.view(-1, D), eps, cb, cs, False, False)
++    return o
++
++
++@pytest.mark.parametrize("rows", [1, 3, 8, 32, 513])
++@pytest.mark.parametrize("dim", [256, 3072])
++@pytest.mark.parametrize("H", [2, 3, 4])
++@pytest.mark.parametrize("y_dtype", [torch.float, torch.half])
++@pytest.mark.parametrize("pending", [False, True])
++@pytest.mark.parametrize("w_dtype", [torch.half, torch.bfloat16])
++def test_wr_site_bit_exact(device, rows, dim, H, y_dtype, pending, w_dtype):
++    if w_dtype == torch.bfloat16 and H != 3:
++        pytest.skip("bfloat16 norm weights are instantiated for 3 streams")
++    g = torch.Generator(device = device).manual_seed(rows * 131 + dim + H)
++    x0 = torch.randn((rows, H, dim), device = device, generator = g) * 3
++    y = (torch.randn((rows, dim), device = device, generator = g) * 2).to(y_dtype)
++    a0 = torch.rand((H,), device = device, generator = g)
++    a1 = torch.rand((H,), device = device, generator = g)
++    w = torch.rand((H,), device = device, generator = g) * 2
++    gamma = 1 - 0.1 * torch.rand((H,), device = device, generator = g)
++    nw0 = torch.randn((dim,), device = device, generator = g).to(w_dtype)
++    nw1 = torch.randn((dim,), device = device, generator = g).to(w_dtype)
++    wg = torch.cat([w, gamma]).contiguous()
++
++    xr = x0.clone().view(1, rows, H, dim)
++    if pending:
++        xr.mul_(gamma.view(1, 1, H, 1)).add_(w.view(1, 1, H, 1) * y.float().view(1, rows, dim).unsqueeze(2))
++    s0 = (xr * a0.view(1, 1, H, 1)).sum(dim = 2)
++    s1 = (xr * a1.view(1, 1, H, 1)).sum(dim = 2)
++    r0 = norm_ref(s0, nw0, 1e-5, 0.0, 1.0)
++    r1 = norm_ref(s1, nw1, 1e-6, 1.0, 1.0)
++
++    xf = x0.clone()
++    o0 = torch.empty((rows, dim), dtype = torch.half, device = device)
++    o1 = torch.empty((rows, dim), dtype = torch.half, device = device)
++    ext.wr_site(xf, y if pending else None, wg if pending else None,
++                a0.cpu(), nw0, o0, 1e-5, 0.0, 1.0, True,
++                a1.cpu(), nw1, o1, 1e-6, 1.0, 1.0, True)
++    assert torch.equal(xf.view_as(xr), xr)
++    assert torch.equal(o0.view_as(r0), r0)
++    assert torch.equal(o1.view_as(r1), r1)
++
++    # Raw (unnormed) fp32 read and the flush-only form
++    o2 = torch.empty((rows, dim), dtype = torch.float, device = device)
++    ext.wr_site(xf, None, None, a0.cpu(), None, o2, 0.0, 0.0, 1.0, False, *NONE_READ)
++    assert torch.equal(o2.view_as(s0), s0)
++    if pending:
++        xg = x0.clone()
++        ext.wr_site(xg, y, wg, *NONE_READ, *NONE_READ)
++        assert torch.equal(xg.view_as(xr), xr)
++
++
++def _wr(device, H, D, use_write, seed):
++    g = torch.Generator().manual_seed(seed)
++    m = WideResidual.__new__(WideResidual)
++    m.hc_mult = H
++    m.max_forget = 0.1
++    m.use_write = use_write
++    m.out_dtype = None
++    m.read_logit = torch.randn(H, generator = g).to(device)
++    m.write_logit = torch.randn(H, generator = g).to(device) if use_write else None
++    m.retention_logit = torch.randn(H, generator = g).to(device) if use_write else None
++    m._precompute()
++    return m
++
++
++class _Norm(hcm.RMSNorm):
++    def __init__(self, D, device, seed):
++        g = torch.Generator().manual_seed(seed)
++        self.key = f"norm{seed}"
++        self.weight = torch.randn(D, generator = g).half().to(device)
++        self.rms_norm_eps = 1e-5
++        self.constant_bias = 0.0
++        self.constant_scale = 1.0
++        self.span_heads = False
++        self.groups = 1
++        self.skip_mm_embeddings = False
++        self.out_dtype = torch.half
++
++
++def _block_chain(sites, x, ys, params):
++    """attn site pair read (+ shortcut read), apply, mlp site read, apply, readout: what a NemoChonk
++    MoE block and the model tail do to the streams"""
++    attn, alt, mlp, readout, n_attn, n_alt, n_mlp = sites
++    pair = attn.mix_norm_pair(x, params, n_attn, alt, n_alt) if hcm._wr_fused else None
++    if pair is None:
++        post, comb, a_in, normed = attn.mix_norm(x, params, n_attn)
++        a_in = a_in if normed else n_attn.forward(a_in, params, out_dtype = torch.half)
++        r = alt.forward(x, params)
++        s_in = n_alt.forward(r, params, out_dtype = torch.half)
++    else:
++        post, comb, a_in, s_in = pair
++    x = attn.apply_(x, ys[0], post, comb, params)
++    post, comb, m_in, normed = mlp.mix_norm(x, params, n_mlp)
++    m_in = m_in if normed else n_mlp.forward(m_in, params, out_dtype = torch.half)
++    x = mlp.apply_(x, ys[1], post, comb, params)
++    out = readout.forward(x, params)
++    hc_flush(params)
++    return a_in, s_in, m_in, out, x
++
++
++@pytest.mark.parametrize("rows", [1, 4, 64])
++def test_wide_residual_fused_sites_match_eager(device, monkeypatch, rows):
++    H, D = 3, 3072
++    sites = (
++        _wr(device, H, D, True, 1), _wr(device, H, D, False, 2), _wr(device, H, D, True, 3),
++        _wr(device, H, D, False, 4), _Norm(D, device, 5), _Norm(D, device, 6), _Norm(D, device, 7),
++    )
++    g = torch.Generator(device = device).manual_seed(rows)
++    x0 = torch.randn((1, rows, H, D), device = device, generator = g)
++    ys = [torch.randn((1, rows, D), device = device, generator = g) for _ in range(2)]
++
++    monkeypatch.setattr(hcm, "_wr_fused", False)
++    ref = _block_chain(sites, x0.clone(), ys, {})
++    monkeypatch.setattr(hcm, "_wr_fused", True)
++    params = {}
++    fused = _block_chain(sites, x0.clone(), ys, params)
++    assert "hc_pending" not in params
++    for a, b in zip(ref, fused):
++        assert torch.equal(a, b)

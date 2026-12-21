@@ -1,0 +1,338 @@
+From 6a7a240c93e8a1c8990f4149893728114d3141f0 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:45:12 +0530
+Subject: [PATCH 09/28] WideResidual: fold the MoE shared-expert add into the
+ deferred write
+
+A Shortcut MoE block summed the shared expert into the routed output with an
+fp32 add launch, then handed the sum to the WideResidual write, which is
+already deferred into the next site's wr_site launch. The block now asks
+the MoE (params["moe_defer_shared"]) to return the shared sum separately.
+apply_ carries it as a second pending output (y2), and wr_site adds it to y
+with the same rounding as the eager +=. Bit-identical, one launch fewer per
+MoE layer. Any configuration other than the plain fp32 add (gates, post
+norms, TP) keeps the add in BlockSparseMLP.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ exllamav3/exllamav3_ext/norm.cu               | 24 +++++++++++--
+ exllamav3/exllamav3_ext/norm.cuh              |  1 +
+ exllamav3/modules/block_sparse_mlp.py         | 11 ++++++
+ exllamav3/modules/hyperconnections.py         | 35 ++++++++++++-------
+ exllamav3/modules/transformer.py              | 18 +++++++++-
+ .../kernels/hyperconnections/test_wr_site.py  | 15 +++++---
+ 6 files changed, 84 insertions(+), 20 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/norm.cu b/exllamav3/exllamav3_ext/norm.cu
+index ab8e16bb..4fafa6fa 100644
+--- a/exllamav3/exllamav3_ext/norm.cu
++++ b/exllamav3/exllamav3_ext/norm.cu
+@@ -771,7 +771,8 @@ void gated_rms_norm
+ // One launch per residual site, replacing the eager chain of up to ~15 small kernels a block runs on its
+ // (rows, H, dim) fp32 streams:
+ //   1. optional pending write (the previous site's apply_, deferred into this call):
+-//        x[h] = gamma[h] * x[h] + w[h] * y
++//        x[h] = gamma[h] * x[h] + w[h] * y        (y = y + y2 first when a second output is pending: a MoE
++//                                                  block's shared-expert sum, added like the eager +=)
+ //   2. up to two reads, each   s = sum_h alpha[h] * x[h]
+ //      followed either by an RMSNorm (same code and thread mapping as rms_norm_kernel's single-pass path,
+ //      so the normalized output is identical to rms_norm on s) into a half output, or a raw fp32 store
+@@ -798,6 +799,7 @@ void wr_site_kernel
+ (
+     float* __restrict__ x,
+     const y_t* __restrict__ y,
++    const y_t* __restrict__ y2,         // optional second pending output, summed into y
+     const float* __restrict__ wg,       // [w[0..H), gamma[0..H)], nullptr = no pending write
+     const WRRead rd0,
+     const WRRead rd1,
+@@ -824,6 +826,16 @@ void wr_site_kernel
+             float4 y4;
+             if constexpr (std::is_same_v<y_t, half>) read_half4<false>(y4, ((const half4*) (y + (size_t) row * dim)) + t);
+             else read_float4(y4, ((const float4*) (y + (size_t) row * dim)) + t);
++            if (y2)
++            {
++                float4 z4;
++                if constexpr (std::is_same_v<y_t, half>) read_half4<false>(z4, ((const half4*) (y2 + (size_t) row * dim)) + t);
++                else read_float4(z4, ((const float4*) (y2 + (size_t) row * dim)) + t);
++                y4.x = __fadd_rn(y4.x, z4.x);
++                y4.y = __fadd_rn(y4.y, z4.y);
++                y4.z = __fadd_rn(y4.z, z4.z);
++                y4.w = __fadd_rn(y4.w, z4.w);
++            }
+             #pragma unroll
+             for (int h = 0; h < H; ++h)
+             {
+@@ -939,6 +951,7 @@ void wr_site
+ (
+     at::Tensor x,
+     const c10::optional<at::Tensor>& y,
++    const c10::optional<at::Tensor>& y2,
+     const c10::optional<at::Tensor>& wg,
+     const c10::optional<at::Tensor>& alpha0,
+     const c10::optional<at::Tensor>& w0,
+@@ -977,6 +990,12 @@ void wr_site
+         TORCH_CHECK(wg->scalar_type() == at::kFloat && wg->is_contiguous() && wg->numel() == 2 * H, "wr_site: wg must be float32 (2 * H)");
+         TORCH_CHECK(wg->device() == x.device(), "wr_site: wg on the wrong device");
+     }
++    if (y2.has_value())
++    {
++        TORCH_CHECK(y.has_value(), "wr_site: y2 without y");
++        TORCH_CHECK(y2->is_contiguous() && y2->numel() == (int64_t) rows * dim && y2->scalar_type() == ty,
++                    "wr_site: y2 must match y");
++    }
+ 
+     at::ScalarType tw0 = at::kHalf, tw1 = at::kHalf;
+     WRRead rd0 = wr_make_read(alpha0, w0, out0, epsilon0, constant_bias0, constant_scale0, norm0, H, rows, dim, tw0);
+@@ -989,13 +1008,14 @@ void wr_site
+ 
+     int threads = MIN(NUM_THREADS, CEIL_DIVIDE(dim / 4, 32) * 32);
+     const void* y_ptr = y.has_value() ? y->data_ptr() : nullptr;
++    const void* y2_ptr = y2.has_value() ? y2->data_ptr() : nullptr;
+     const float* wg_ptr = wg.has_value() ? (const float*) wg->data_ptr() : nullptr;
+ 
+     #define __(_H, _ty, __ty, _tw, __tw)                                                            \
+     if (H == _H && ty == at::_ty && tw == at::_tw)                                                  \
+     {                                                                                               \
+         wr_site_kernel<_H, __ty, __tw><<<rows, threads, 0, stream>>>                                \
+-            ((float*) x.data_ptr(), (const __ty*) y_ptr, wg_ptr, rd0, rd1, num_reads, dim);         \
++            ((float*) x.data_ptr(), (const __ty*) y_ptr, (const __ty*) y2_ptr, wg_ptr, rd0, rd1, num_reads, dim); \
+     }
+          __(3, kFloat, float, kHalf,     half)
+     else __(3, kHalf,  half,  kHalf,     half)
+diff --git a/exllamav3/exllamav3_ext/norm.cuh b/exllamav3/exllamav3_ext/norm.cuh
+index 7296ef2e..6b4718e9 100644
+--- a/exllamav3/exllamav3_ext/norm.cuh
++++ b/exllamav3/exllamav3_ext/norm.cuh
+@@ -82,6 +82,7 @@ void wr_site
+ (
+     at::Tensor x,
+     const c10::optional<at::Tensor>& y,
++    const c10::optional<at::Tensor>& y2,
+     const c10::optional<at::Tensor>& wg,
+     const c10::optional<at::Tensor>& alpha0,
+     const c10::optional<at::Tensor>& w0,
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index 8441f944..d3c62e2e 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -1377,6 +1377,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         return ok
+ 
+ 
++    # TransformerBlock may ask forward() to hand the shared-expert sum back in params["moe_shared_out"] instead
++    # of adding it (params["moe_defer_shared"]); forward() only does so when the add is a plain fp32 +=
++    can_defer_shared = True
++
+     def can_issue_early(self, rows: int, params: dict) -> bool:
+         """
+         True when this step's CPU split job can be routed and handed to the worker before the
+@@ -2153,6 +2157,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                         ext.add_sigmoid_gate(y, z, final_hidden_states)
+                     else:
+                         ext.add_sigmoid_gate_proj(y, x, final_hidden_states, self.shared_gate.inner.weight)
++                elif (
++                    params.get("moe_defer_shared") and not self.tp_reduce and out_dtype in (None, torch.float) and
++                    y.dtype == torch.float and final_hidden_states.dtype == torch.float and
++                    y.shape == final_hidden_states.shape and y.is_contiguous() and final_hidden_states.is_contiguous()
++                ):
++                    # The caller folds the shared sum into its residual write (TransformerBlock defer_shared)
++                    params["moe_shared_out"] = y
+                 else:
+                     final_hidden_states += y
+ 
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index a1a6735b..2593b80f 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -37,7 +37,8 @@ _HC_FOLD_MAX_R = HC_FOLD_MAX_R
+ # read + RMSNorm in one launch, bit-identical to the eager chain); EXL3_WR_FUSED=0 restores the torch ops
+ _wr_fused = os.environ.get("EXL3_WR_FUSED", "1") != "0" and hasattr(ext, "wr_site")
+ 
+-# Tag of a deferred WideResidual write in params["hc_pending"]: (streams, y, None, None, (_WR_PENDING, wg))
++# Tag of a deferred WideResidual write in params["hc_pending"]: (streams, y, None, None, (_WR_PENDING, wg, y2)),
++# y2 an optional second sublayer output summed into y (a MoE block's shared-expert sum)
+ _WR_PENDING = "wide_residual"
+ 
+ _hc_mismatch_warned = False
+@@ -67,9 +68,9 @@ def hc_flush(params: dict):
+     anything other than the next site's mix reads its streams"""
+     p = params.pop("hc_pending", None)
+     if p is not None and len(p) == 5 and p[4][0] == _WR_PENDING:
+-        x, y, _, _, (_, wg) = p
++        x, y, _, _, (_, wg, y2) = p
+         b, s, H, D = x.shape
+-        ext.wr_site(x.view(b * s, H, D), y.view(b * s, D), wg,
++        ext.wr_site(x.view(b * s, H, D), y.view(b * s, D), y2.view(b * s, D) if y2 is not None else None, wg,
+                     None, None, None, 0.0, 0.0, 1.0, False, None, None, None, 0.0, 0.0, 1.0, False)
+     elif p is not None:
+         x, y, post, comb = p
+@@ -1268,6 +1269,10 @@ class WideResidual(Module):
+             streams.shape[3] % 4 == 0 and streams.shape[3] <= 4096 and streams.device.type == "cuda"
+         )
+ 
++    def can_defer_y2(self, streams: torch.Tensor) -> bool:
++        """apply_ can take the sublayer output in two parts (y, y2) and fold their sum into the deferred write"""
++        return self.use_write and self._wg is not None and self._fused_ok(streams)
++
+     @staticmethod
+     def _norm_args(norm, params: dict, D: int):
+         """(weight, eps, constant_bias, constant_scale) when the RMSNorm can run inside wr_site, else None"""
+@@ -1282,17 +1287,17 @@ class WideResidual(Module):
+ 
+     @staticmethod
+     def _take_pending(params: dict, streams: torch.Tensor):
+-        """The deferred write a fused read can fold in: (y, wg) when params["hc_pending"] is a WideResidual
+-        write to these very streams, else flushes whatever is pending and returns (None, None)"""
++        """The deferred write a fused read can fold in: (y, wg, y2) when params["hc_pending"] is a WideResidual
++        write to these very streams, else flushes whatever is pending and returns (None, None, None)"""
+         pend = params.get("hc_pending")
+         if pend is None:
+-            return None, None
++            return None, None, None
+         if len(pend) == 5 and pend[4][0] == _WR_PENDING and pend[0].data_ptr() == streams.data_ptr() \
+                 and pend[0].shape == streams.shape:
+             params.pop("hc_pending")
+-            return pend[1], pend[4][1]
++            return pend[1], pend[4][1], pend[4][2]
+         hc_flush(params)
+-        return None, None
++        return None, None, None
+ 
+     def fused_read(self, streams: torch.Tensor, params: dict, norm = None, second = None):
+         """
+@@ -1315,9 +1320,10 @@ class WideResidual(Module):
+                 if na is None:
+                     return None
+             args.append((hc, na))
+-        y, wg = self._take_pending(params, streams)
++        y, wg, y2 = self._take_pending(params, streams)
+         outs = []
+-        call = [streams.view(b * s, H, D), y.view(b * s, D) if y is not None else None, wg]
++        call = [streams.view(b * s, H, D), y.view(b * s, D) if y is not None else None,
++                y2.view(b * s, D) if y2 is not None else None, wg]
+         for hc, na in args:
+             out = torch.empty((b, s, D), dtype = torch.half if na is not None else torch.float, device = streams.device)
+             outs.append(out)
+@@ -1398,17 +1404,22 @@ class WideResidual(Module):
+         post: torch.Tensor,
+         comb: torch.Tensor | None,
+         params: dict,
++        y2: torch.Tensor | None = None,
+     ):
++        """y2: optional second sublayer output joining the streams with y (y + y2, see can_defer_y2)"""
+         if "hc_pending" in params:
+             hc_flush(params)
+         if (
+             post is self._w and comb is self._gamma and self._wg is not None and
+             "quant_preserve" not in params and "capture" not in params and self._fused_ok(x) and
+-            y.dtype in (torch.float, torch.half) and y.is_contiguous() and y.numel() * self.hc_mult == x.numel()
++            y.dtype in (torch.float, torch.half) and y.is_contiguous() and y.numel() * self.hc_mult == x.numel() and
++            (y2 is None or (y2.dtype == y.dtype and y2.is_contiguous() and y2.shape == y.shape))
+         ):
+             # Deferred into the next read of these streams (wr_site), or hc_flush
+-            params["hc_pending"] = (x, y, None, None, (_WR_PENDING, self._wg))
++            params["hc_pending"] = (x, y, None, None, (_WR_PENDING, self._wg, y2))
+             return x
++        if y2 is not None:
++            y = y + y2
+         delta = post * y.float().unsqueeze(2)
+         if "quant_preserve" in params or "capture" in params:
+             return x * comb + delta
+diff --git a/exllamav3/modules/transformer.py b/exllamav3/modules/transformer.py
+index 0da3d5f9..994e2d2b 100644
+--- a/exllamav3/modules/transformer.py
++++ b/exllamav3/modules/transformer.py
+@@ -336,6 +336,15 @@ class TransformerBlock(Module):
+                 (out_dtype or self.out_dtype) in (None, x.dtype)
+             )
+             deferred_mlp = None
++            # MoE shared-expert sum handed back separately and folded into the deferred residual write
++            # (WideResidual.apply_ y2) instead of its own add launch
++            defer_shared = (
++                self.mlp_hc is not None and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
++                hasattr(self.mlp_hc, "can_defer_y2") and self.mlp_hc.can_defer_y2(x) and
++                getattr(self.mlp, "can_defer_shared", False)
++            )
++            if defer_shared:
++                params["moe_defer_shared"] = True
+             if can_defer_mlp_ar:
+                 backend.arm_defer_all_reduce(True)
+                 try:
+@@ -345,6 +354,10 @@ class TransformerBlock(Module):
+                 deferred_mlp = backend.take_deferred_all_reduce()
+             else:
+                 y = self.mlp.forward(y, params)
++            y2 = None
++            if defer_shared:
++                params.pop("moe_defer_shared", None)
++                y2 = params.pop("moe_shared_out", None)
+             if deferred_mlp is not None:
+                 ar_t, ar_c = deferred_mlp
+                 if ar_t is y and y.shape == x.shape and backend.can_direct_all_reduce(y):
+@@ -357,7 +370,10 @@ class TransformerBlock(Module):
+             if self.mlp_hc:
+                 if self.mlp_post_norm:
+                     y = self.mlp_post_norm.forward(y, params, out_dtype = torch.float)
+-                x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
++                if y2 is not None:
++                    x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params, y2 = y2)
++                else:
++                    x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
+             elif self.mlp_post_norm:
+                 self.mlp_post_norm.forward(y, params, residual = x)
+             elif (
+diff --git a/tests/kernels/hyperconnections/test_wr_site.py b/tests/kernels/hyperconnections/test_wr_site.py
+index 757d918b..77bca120 100644
+--- a/tests/kernels/hyperconnections/test_wr_site.py
++++ b/tests/kernels/hyperconnections/test_wr_site.py
+@@ -30,12 +30,16 @@ def norm_ref(s, w, eps, cb, cs):
+ @pytest.mark.parametrize("y_dtype", [torch.float, torch.half])
+ @pytest.mark.parametrize("pending", [False, True])
+ @pytest.mark.parametrize("w_dtype", [torch.half, torch.bfloat16])
+-def test_wr_site_bit_exact(device, rows, dim, H, y_dtype, pending, w_dtype):
++@pytest.mark.parametrize("with_y2", [False, True])
++def test_wr_site_bit_exact(device, rows, dim, H, y_dtype, pending, w_dtype, with_y2):
++    if with_y2 and not pending:
++        pytest.skip("y2 is part of a pending write")
+     if w_dtype == torch.bfloat16 and H != 3:
+         pytest.skip("bfloat16 norm weights are instantiated for 3 streams")
+     g = torch.Generator(device = device).manual_seed(rows * 131 + dim + H)
+     x0 = torch.randn((rows, H, dim), device = device, generator = g) * 3
+     y = (torch.randn((rows, dim), device = device, generator = g) * 2).to(y_dtype)
++    y2 = (torch.randn((rows, dim), device = device, generator = g) * 2).to(y_dtype) if with_y2 else None
+     a0 = torch.rand((H,), device = device, generator = g)
+     a1 = torch.rand((H,), device = device, generator = g)
+     w = torch.rand((H,), device = device, generator = g) * 2
+@@ -46,7 +50,8 @@ def test_wr_site_bit_exact(device, rows, dim, H, y_dtype, pending, w_dtype):
+ 
+     xr = x0.clone().view(1, rows, H, dim)
+     if pending:
+-        xr.mul_(gamma.view(1, 1, H, 1)).add_(w.view(1, 1, H, 1) * y.float().view(1, rows, dim).unsqueeze(2))
++        ys = y.float() + y2.float() if with_y2 else y.float()   # MoE: final += shared, then the write
++        xr.mul_(gamma.view(1, 1, H, 1)).add_(w.view(1, 1, H, 1) * ys.view(1, rows, dim).unsqueeze(2))
+     s0 = (xr * a0.view(1, 1, H, 1)).sum(dim = 2)
+     s1 = (xr * a1.view(1, 1, H, 1)).sum(dim = 2)
+     r0 = norm_ref(s0, nw0, 1e-5, 0.0, 1.0)
+@@ -55,7 +60,7 @@ def test_wr_site_bit_exact(device, rows, dim, H, y_dtype, pending, w_dtype):
+     xf = x0.clone()
+     o0 = torch.empty((rows, dim), dtype = torch.half, device = device)
+     o1 = torch.empty((rows, dim), dtype = torch.half, device = device)
+-    ext.wr_site(xf, y if pending else None, wg if pending else None,
++    ext.wr_site(xf, y if pending else None, y2, wg if pending else None,
+                 a0.cpu(), nw0, o0, 1e-5, 0.0, 1.0, True,
+                 a1.cpu(), nw1, o1, 1e-6, 1.0, 1.0, True)
+     assert torch.equal(xf.view_as(xr), xr)
+@@ -64,11 +69,11 @@ def test_wr_site_bit_exact(device, rows, dim, H, y_dtype, pending, w_dtype):
+ 
+     # Raw (unnormed) fp32 read and the flush-only form
+     o2 = torch.empty((rows, dim), dtype = torch.float, device = device)
+-    ext.wr_site(xf, None, None, a0.cpu(), None, o2, 0.0, 0.0, 1.0, False, *NONE_READ)
++    ext.wr_site(xf, None, None, None, a0.cpu(), None, o2, 0.0, 0.0, 1.0, False, *NONE_READ)
+     assert torch.equal(o2.view_as(s0), s0)
+     if pending:
+         xg = x0.clone()
+-        ext.wr_site(xg, y, wg, *NONE_READ, *NONE_READ)
++        ext.wr_site(xg, y, y2, wg, *NONE_READ, *NONE_READ)
+         assert torch.equal(xg.view_as(xr), xr)
+ 
+ 

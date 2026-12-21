@@ -28,6 +28,10 @@
 #   setup/download_models.sh glimmer35  Muse-Glimmer-1.5-30B EXL3 3.5 bpw (16.2 GB) + the same drafter; ~17.9 GB in all
 #   setup/download_models.sh glimmer-main / glimmer35-main  the 3.0 / 3.5 bpw main model only (for DRAFT=none)
 #   setup/download_models.sh glimmer-draft  the Muse-Glimmer DFlash2 drafter only
+#   setup/download_models.sh nemochonk      NemoChonk-Nano-95B-A7B-Preview EXL3 SC2.60bpw (turboderp's self-calibrated
+#                                           2.60 bpw quant, 31.7 GB: 0.0376 KLD, Pixtral vision + MTP head included)
+#   setup/download_models.sh nemochonk-draft  TensorFold's BF16 DFlash2 drafter for NemoChonk (1.84 GB, into DRAFT_DIR;
+#                                             run setup/requant_draft.sh nemochonk to convert to 4.0 bpw EXL3, ~634 MB)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MODELS_DIR=${MODELS_DIR:-models}
@@ -143,6 +147,21 @@ glimmer_draft() {
     fetch aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed 8412b274ab5db8d7e8ef2603a87ad240fed26adb \
         "$DRAFT_DIR/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed"
 }
+nemochonk() {
+    # turboderp's self-calibrated 2.60 bpw EXL3 quant of mistralai/NemoChonk-Nano-95B-A7B-Preview (0.0376 KLD, 31.7 GB;
+    # Mistral 5 Ecosystem Open-Weight License), pinned to the tested commit. Ships chat_template.jinja, Pixtral vision,
+    # and the MTP head; serve/config.nemochonk.yml selects serve/templates/nemochonk-low-default.jinja so reasoning_effort
+    # defaults to "low" instead of upstream "high".
+    fetch turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 e92fe3db7ecb052d952d619c8f533dbe530f6a40 \
+        "$MODELS_DIR/NemoChonk-Nano-95B-A7B-EXL3-SC2.60bpw"
+}
+nemochonk_draft() {
+    # TensorFold's BF16 DFlash2 drafter for NemoChonk-Nano-95B-A7B (1.84 GB; Mistral 5 Ecosystem Open-Weight License),
+    # pinned to the tested commit. Convert to 4.0 bpw EXL3 (634 MB disk / 366 MB weights, -1.18 GiB peak VRAM, +19.6%
+    # faster than BF16) with: setup/requant_draft.sh nemochonk
+    fetch TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 58774b4a72a121a0ed1dfdb33de1504649b11a3f \
+        "$DRAFT_DIR/NemoChonk-Nano-95B-A7B-DFlash2-bf16"
+}
 
 case ${1:-default} in
     default | qwen4) qwen4; qwen4_draft ;;
@@ -163,6 +182,9 @@ case ${1:-default} in
     glimmer-main) glimmer ;;
     glimmer35-main) glimmer35 ;;
     glimmer-draft) glimmer_draft ;;
-    *) echo "usage: $0 [qwen4|qwen4-main|qwen4-draft|qwen38|qwen|main|draft|3.0bpw-plain|draft-bf16|draft-mia|2.5bpw|inkling|inkling-draft|inkling-draft-bf16|glimmer|glimmer30|glimmer35|glimmer-main|glimmer35-main|glimmer-draft]" >&2
+    nemochonk | nemochonk-main) nemochonk ;;
+    nemochonk-draft | nemochonk-draft-bf16) nemochonk_draft ;;
+    nemochonk-all) nemochonk; nemochonk_draft ;;
+    *) echo "usage: $0 [qwen4|qwen4-main|qwen4-draft|qwen38|qwen|main|draft|3.0bpw-plain|draft-bf16|draft-mia|2.5bpw|inkling|inkling-draft|inkling-draft-bf16|glimmer|glimmer30|glimmer35|glimmer-main|glimmer35-main|glimmer-draft|nemochonk|nemochonk-main|nemochonk-draft|nemochonk-all]" >&2
        exit 2 ;;
 esac

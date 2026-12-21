@@ -1,0 +1,462 @@
+From c7f54c0c9e35a71921fc9bcc73ba6dd37d2dab8e Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:04:49 +0530
+Subject: [PATCH 06/28] Shortcut MoE: issue the CPU split job before the
+ block's mixer
+
+NemoChonk's Latent Shortcut MoE routes on the pre-attention residual
+(alt_residual_channel), so routing, the latent projection and the CPU split
+submit only depend on state that exists before attention / GDP runs. Issue
+them right after the residual read in TransformerBlock, so the CPU worker
+computes concurrently with the mixer as well as with the GPU expert work.
+Previously the 4-row MTP verify spent about a third of its step in the
+collect wait.
+
+Decode-size steps only (prefill chunks keep the streamed path), and not for
+calibration, TP, whole-layer offload or runtime-LoRA configurations
+(BlockSparseMLP.can_issue_early). EXL3_MOE_EARLY_ISSUE=0 restores the old
+order for A/B testing.
+
+RX 9070 XT, NemoChonk-Nano-95B-A7B SC2.60bpw, SPLIT=368, 256k Q4 KV,
+static placement: NO_DRAFT 62.3 -> 74.1 tok/s with bit-identical greedy
+output (3 prompts x 256 tokens); MTP d3 bs1 69.3 -> 78.2, bs2 99.0 -> 118.3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ exllamav3/modules/block_sparse_mlp.py     | 262 ++++++++++++++--------
+ exllamav3/modules/transformer.py          |  22 +-
+ tests/modules/test_nemochonk_moe_early.py |  90 ++++++++
+ 3 files changed, 273 insertions(+), 101 deletions(-)
+ create mode 100644 tests/modules/test_nemochonk_moe_early.py
+
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index c44b7061..8441f944 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -49,6 +49,10 @@ FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
+ # Prefill internal sub-chunk size (shared experts accumulation + FUSED_DET scratch wave cap); 0 disables
+ _moe_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+ 
++# Shortcut-MoE early CPU issue (see BlockSparseMLP.can_issue_early); EXL3_MOE_EARLY_ISSUE=0 restores
++# issuing the CPU split job from inside forward(), after the block's mixer, for A/B testing
++_early_issue = os.environ.get("EXL3_MOE_EARLY_ISSUE", "1") != "0"
++
+ @dataclass
+ class FusedBuffers:
+     temp_state_g: torch.Tensor
+@@ -1373,6 +1377,56 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         return ok
+ 
+ 
++    def can_issue_early(self, rows: int, params: dict) -> bool:
++        """
++        True when this step's CPU split job can be routed and handed to the worker before the
++        block's mixer runs (TransformerBlock calls issue_early() right after the residual read).
++        With alt_residual_channel (NemoChonk Shortcut MoE) routing and the latent projection read
++        only the pre-attention state, so the worker can compute concurrently with attention / GDP
++        instead of only with the GPU expert work, which is all that hides it otherwise (a 4-row MTP
++        verify spends a third of its step waiting on the worker). Decode-size steps only (prefill
++        chunks take the streamed path, which overlaps internally), and none of the calibration,
++        TP, offload or runtime-LoRA configurations
++        """
++        if not (
++            _early_issue and self.alt_residual_channel and self.cpu_split_first is not None and
++            not self.cpu_offload and self.routing_gate is not None and self.routing_device is None and
++            self.routed_pre_norm is None and getattr(self, "cpu_host", None) is not None and
++            rows < self.cpu_host.stream_min_rows
++        ):
++            return False
++        if (
++            params.get("activate_all_experts") or params.get("autosplit_measure") or params.get("tp_warmup") or
++            "capture_sens" in params or "capture" in params or params.get("moe_affinity") is not None
++        ):
++            return False
++        if self._lora_epoch != lora_epoch.value:
++            self._lora_refresh()
++        if params.get("use_lora", True) and (
++            self._experts_lora or self._sh_fused_lora or self._router_lora_cfg is not None
++        ):
++            return False
++        return True
++
++
++    def issue_early(self, residual: torch.Tensor, params: dict):
++        """
++        Route the pre-attention residual, project it to the latent width and submit the CPU split
++        job, exactly as forward() would; forward() picks the result up from params["moe_early"]
++        """
++        y = residual.view(-1, self.hidden_size)
++        bsz = y.shape[0]
++        if self.router_pre_norm:
++            z = self.router_pre_norm.forward(y, params, out_dtype = torch.half)
++        else:
++            z = y
++        selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
++        if self.latent_in is not None:
++            y = self.latent_in.forward(y, params)
++        cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
++        params["moe_early"] = (self, y, selected_experts, routing_weights, cpu_partial, cpu_pending)
++
++
+     @override
+     def forward(
+         self,
+@@ -1381,6 +1435,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         out_dtype: torch.dtype | None = None
+     ) -> torch.Tensor:
+ 
++        early = params.pop("moe_early", None)
++        assert early is None or early[0] is self, "moe_early handle consumed by the wrong module"
++
+         if self.alt_residual_channel:
+             y = params["residual"].view(-1, self.hidden_size)
+         else:
+@@ -1430,106 +1487,113 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
+         bszn_eligible = self.bc is not None and bsz <= self._bszn_max()
+ 
+-        # Routing
+-        if self.router_pre_norm:
+-            z = self.router_pre_norm.forward(y, params, out_dtype = torch.half)
++        if early is not None:
++            # Routed, projected and submitted ahead of the mixer (issue_early)
++            _, y, selected_experts, routing_weights, cpu_partial, cpu_pending = early
++            sens_weights = None
++            aff_w = None
++            aff = None
+         else:
+-            z = y
+-
+-        routing_cfg = router_lora_cfg or self.routing_cfg
+-        if self.routing_gate is not None:
+-            selected_experts, routing_weights = self.routing_fn(bsz, routing_cfg, z, params)
+-            if params.get("activate_all_experts") and "capture_qmaps" in params:
+-                selected_experts, routing_weights = \
+-                    self.capture_pass_experts(selected_experts, routing_weights, params["capture_qmaps"])
+-        elif bsz == 1:
+-            # Stable broadcast targets rather than per-call allocations
+-            if self.bcast_sel_bsz1 is None:
+-                self.bcast_sel_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.long, device = self.device)
+-                self.bcast_weights_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.half, device = self.device)
+-            selected_experts = self.bcast_sel_bsz1
+-            routing_weights = self.bcast_weights_bsz1
+-        else:
+-            selected_experts = torch.empty((bsz, self.num_experts_per_tok), dtype = torch.long, device = self.device)
+-            routing_weights = torch.empty((bsz, self.num_experts_per_tok), dtype = torch.half, device = self.device)
+-
+-        # Extra norm (Gemma4)
+-        if self.routed_pre_norm:
+-            y = self.routed_pre_norm.forward(y, params, out_dtype = torch.half)
+-
+-        # Latent MoE: the experts (GPU and CPU-resident alike) see the projected input
+-        if self.latent_in is not None:
+-            y = self.latent_in.forward(y, params)
+-
+-        # Calibration with every expert active: the routing the model would actually do, as dense per-expert
+-        # row weights (zero where an expert is not selected), weights the experts' output sensitivity and,
+-        # with affinity-weighted expert Hessians (convert.py --moe_affinity_eps), their Hessians
+-        aff = params.get("moe_affinity")
+-        sens_weights = None
+-        aff_w = None
+-        if self.routing_gate is not None and params.get("activate_all_experts"):
+-            need_sens = "capture_sens" in params and self.gated
+-            if need_sens or aff is not None:
+-                sel, w = self.routing_fn(
+-                    bsz, routing_cfg, z, {k: v for k, v in params.items() if k != "activate_all_experts"})
+-                routed_w = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
+-                routed_w.scatter_(1, sel, w.float())
+-                if need_sens:
+-                    sens_weights = routed_w
+-                if aff is not None:
+-                    aff_w = routed_w.clamp_min(0)
+-                    # Keep the per-expert weight sums and a fixed random sample of (expert input, routing) rows
+-                    # for the per-expert gate/up Hessians, built from the sample just before quantization (see
+-                    # conversion/moe_affinity.py). Once per module when the capture runs in passes
+-                    pass_qmaps = params.get("capture_qmaps")
+-                    if pass_qmaps is None or self.ups[0].qmap in pass_qmaps:
+-                        st = aff["layers"].setdefault(self.key, {"x": [], "sel": [], "w": [], "psum": 0.0, "rows": 0})
+-                        st["psum"] = st["psum"] + routed_w.sum(0)
+-                        st["rows"] += bsz
+-                        keep = (torch.rand(bsz, generator = aff["generator"]) < aff["frac"]).to(y.device)
+-                        if keep.any():
+-                            st["x"].append(y[keep].half().cpu())
+-                            st["sel"].append(sel[keep].cpu())
+-                            st["w"].append(w[keep].half().cpu())
+-        elif "capture_sens" in params and self.gated and self.routing_gate is not None:
+-            sens_weights = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
+-            sens_weights.scatter_(1, selected_experts, routing_weights.float())
+-
+-        if params.get("tp_warmup"):
+-            # Warmup runs without collectives on garbage-but-finite streams: every rank takes a
+-            # random (valid, spread-out) selection instead of routing, which exercises the
+-            # expert paths at realistic row counts (and ranks without a gate have no selection)
+-            selected_experts.random_(0, self.num_experts)
+-            routing_weights.fill_(1.0 / self.num_experts_per_tok)
+-        elif self.routing_device is not None:
+-            # Selection made on the routing rank and broadcast (router types not yet on the
+-            # deterministic paths, or EXL3_TP_ROUTING_CHECK, which keeps the broadcast so this
+-            # rank's own selection can be compared against it)
+-            check = _routing_check and self.routing_device != self.device and self.routing_gate is not None
+-            if check:
+-                local_sel, local_w = selected_experts.clone(), routing_weights.clone()
+-            params["backend"].broadcast(selected_experts, src_device = self.routing_device)
+-            params["backend"].broadcast(routing_weights, src_device = self.routing_device)
+-            if check:
+-                _routing_check_compare(self.key, local_sel, local_w, selected_experts, routing_weights)
+-
+-        # Runtime-LoRA guards (experts_lora / sh_fused_lora computed above, gated by use_lora)
+-
+-        # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
+-        # share to the worker now so it computes concurrently with the GPU expert paths below
+-        # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum.
+-        # Offloaded GPU expert modules are never resident on GPU, so reject routed-expert LoRA
+-        # loudly rather than silently bypassing it.
+-        cpu_partial = None
+-        cpu_pending = None
+-        if self.cpu_split_first is not None:
+-            if experts_lora:
+-                raise RuntimeError(
+-                    f"{self.key}: runtime LoRA on routed expert projections is not supported "
+-                    f"with CPU expert split (tail expert weights are not resident on GPU)"
+-                )
+-            if not params.get("autosplit_measure"):
+-                cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
++            # Routing
++            if self.router_pre_norm:
++                z = self.router_pre_norm.forward(y, params, out_dtype = torch.half)
++            else:
++                z = y
++
++            routing_cfg = router_lora_cfg or self.routing_cfg
++            if self.routing_gate is not None:
++                selected_experts, routing_weights = self.routing_fn(bsz, routing_cfg, z, params)
++                if params.get("activate_all_experts") and "capture_qmaps" in params:
++                    selected_experts, routing_weights = \
++                        self.capture_pass_experts(selected_experts, routing_weights, params["capture_qmaps"])
++            elif bsz == 1:
++                # Stable broadcast targets rather than per-call allocations
++                if self.bcast_sel_bsz1 is None:
++                    self.bcast_sel_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.long, device = self.device)
++                    self.bcast_weights_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.half, device = self.device)
++                selected_experts = self.bcast_sel_bsz1
++                routing_weights = self.bcast_weights_bsz1
++            else:
++                selected_experts = torch.empty((bsz, self.num_experts_per_tok), dtype = torch.long, device = self.device)
++                routing_weights = torch.empty((bsz, self.num_experts_per_tok), dtype = torch.half, device = self.device)
++
++            # Extra norm (Gemma4)
++            if self.routed_pre_norm:
++                y = self.routed_pre_norm.forward(y, params, out_dtype = torch.half)
++
++            # Latent MoE: the experts (GPU and CPU-resident alike) see the projected input
++            if self.latent_in is not None:
++                y = self.latent_in.forward(y, params)
++
++            # Calibration with every expert active: the routing the model would actually do, as dense per-expert
++            # row weights (zero where an expert is not selected), weights the experts' output sensitivity and,
++            # with affinity-weighted expert Hessians (convert.py --moe_affinity_eps), their Hessians
++            aff = params.get("moe_affinity")
++            sens_weights = None
++            aff_w = None
++            if self.routing_gate is not None and params.get("activate_all_experts"):
++                need_sens = "capture_sens" in params and self.gated
++                if need_sens or aff is not None:
++                    sel, w = self.routing_fn(
++                        bsz, routing_cfg, z, {k: v for k, v in params.items() if k != "activate_all_experts"})
++                    routed_w = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
++                    routed_w.scatter_(1, sel, w.float())
++                    if need_sens:
++                        sens_weights = routed_w
++                    if aff is not None:
++                        aff_w = routed_w.clamp_min(0)
++                        # Keep the per-expert weight sums and a fixed random sample of (expert input, routing) rows
++                        # for the per-expert gate/up Hessians, built from the sample just before quantization (see
++                        # conversion/moe_affinity.py). Once per module when the capture runs in passes
++                        pass_qmaps = params.get("capture_qmaps")
++                        if pass_qmaps is None or self.ups[0].qmap in pass_qmaps:
++                            st = aff["layers"].setdefault(self.key, {"x": [], "sel": [], "w": [], "psum": 0.0, "rows": 0})
++                            st["psum"] = st["psum"] + routed_w.sum(0)
++                            st["rows"] += bsz
++                            keep = (torch.rand(bsz, generator = aff["generator"]) < aff["frac"]).to(y.device)
++                            if keep.any():
++                                st["x"].append(y[keep].half().cpu())
++                                st["sel"].append(sel[keep].cpu())
++                                st["w"].append(w[keep].half().cpu())
++            elif "capture_sens" in params and self.gated and self.routing_gate is not None:
++                sens_weights = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
++                sens_weights.scatter_(1, selected_experts, routing_weights.float())
++
++            if params.get("tp_warmup"):
++                # Warmup runs without collectives on garbage-but-finite streams: every rank takes a
++                # random (valid, spread-out) selection instead of routing, which exercises the
++                # expert paths at realistic row counts (and ranks without a gate have no selection)
++                selected_experts.random_(0, self.num_experts)
++                routing_weights.fill_(1.0 / self.num_experts_per_tok)
++            elif self.routing_device is not None:
++                # Selection made on the routing rank and broadcast (router types not yet on the
++                # deterministic paths, or EXL3_TP_ROUTING_CHECK, which keeps the broadcast so this
++                # rank's own selection can be compared against it)
++                check = _routing_check and self.routing_device != self.device and self.routing_gate is not None
++                if check:
++                    local_sel, local_w = selected_experts.clone(), routing_weights.clone()
++                params["backend"].broadcast(selected_experts, src_device = self.routing_device)
++                params["backend"].broadcast(routing_weights, src_device = self.routing_device)
++                if check:
++                    _routing_check_compare(self.key, local_sel, local_w, selected_experts, routing_weights)
++
++            # Runtime-LoRA guards (experts_lora / sh_fused_lora computed above, gated by use_lora)
++
++            # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
++            # share to the worker now so it computes concurrently with the GPU expert paths below
++            # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum.
++            # Offloaded GPU expert modules are never resident on GPU, so reject routed-expert LoRA
++            # loudly rather than silently bypassing it.
++            cpu_partial = None
++            cpu_pending = None
++            if self.cpu_split_first is not None:
++                if experts_lora:
++                    raise RuntimeError(
++                        f"{self.key}: runtime LoRA on routed expert projections is not supported "
++                        f"with CPU expert split (tail expert weights are not resident on GPU)"
++                    )
++                if not params.get("autosplit_measure"):
++                    cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
+ 
+         fhs_ext = None
+         if self.cpu_offload:
+diff --git a/exllamav3/modules/transformer.py b/exllamav3/modules/transformer.py
+index 508c688d..b4586cf1 100644
+--- a/exllamav3/modules/transformer.py
++++ b/exllamav3/modules/transformer.py
+@@ -197,6 +197,25 @@ class TransformerBlock(Module):
+             hc_mult = (self.attn_hc or self.mlp_hc).hc_mult
+             x = x.float().unsqueeze(2).expand(-1, -1, hc_mult, -1).contiguous()
+ 
++        # Shortcut MoE (alt residual channel): the routed experts read the pre-attention state, so a
++        # decode-size CPU split job is routed and submitted before the mixer runs and the CPU worker
++        # computes concurrently with attention / GDP (BlockSparseMLP.can_issue_early)
++        alt_resid = None
++        if (
++            self.attn and self.mlp is not None and
++            (self.alt_mlp_hc is not None or self.alt_mlp_norm is not None) and
++            not (params.get("prefill") and not export_state) and
++            self.attn.device == self.device and
++            hasattr(self.mlp, "can_issue_early") and
++            self.mlp.can_issue_early(x.shape[0] * x.shape[1], params)
++        ):
++            r = self.alt_mlp_hc.forward(x, params) if self.alt_mlp_hc is not None else x
++            alt_resid = (
++                self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
++                if self.alt_mlp_norm is not None else r.half()
++            )
++            self.mlp.issue_early(alt_resid, params)
++
+         if self.attn:
+             if self.attn_hc:
+                 hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
+@@ -251,8 +270,7 @@ class TransformerBlock(Module):
+                 return x
+             # Alternate pre-attention MLP input (e.g. NemoChonk Shortcut MoE: routed experts read
+             # pre-attention state via params["residual"] while shared experts read post-attention x)
+-            alt_resid = None
+-            if self.alt_mlp_hc is not None or self.alt_mlp_norm is not None:
++            if alt_resid is None and (self.alt_mlp_hc is not None or self.alt_mlp_norm is not None):
+                 r = self.alt_mlp_hc.forward(x, params) if self.alt_mlp_hc is not None else x
+                 alt_resid = (
+                     self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
+diff --git a/tests/modules/test_nemochonk_moe_early.py b/tests/modules/test_nemochonk_moe_early.py
+new file mode 100644
+index 00000000..400bf60c
+--- /dev/null
++++ b/tests/modules/test_nemochonk_moe_early.py
+@@ -0,0 +1,90 @@
++"""
++Shortcut-MoE early CPU issue (BlockSparseMLP.can_issue_early / issue_early, TransformerBlock): a
++decode-size step of an alt-residual-channel MoE is routed, projected to the latent width and handed to
++the CPU split worker before the block's mixer runs. The early path must compute exactly what the late
++path computes. The synthetic NemoChonk checkpoint has unquantized experts (no CPU split), so the
++early path is forced on with a CPU submit that hands nothing to a worker; this exercises the
++restructured BlockSparseMLP.forward (routing / latent projection / CPU handles taken from
++params["moe_early"]) and the TransformerBlock reordering (pre-attention residual read) end to end.
++"""
++
++import pytest
++import torch
++
++from exllamav3 import Config, Model, Cache
++from exllamav3.modules import BlockSparseMLP
++import exllamav3.modules.block_sparse_mlp as bsm
++
++from test_nemochonk import _build_synthetic_nemochonk
++
++pytestmark = pytest.mark.moe
++
++
++def _decode_pass(model, cache, ids, steps):
++    rs = cache.get_new_state()
++    bt = torch.tensor([[0]], dtype = torch.int32)
++    out = []
++    model.forward(ids[:, :8], params = {
++        "attn_mode": "flash_attn", "block_table": bt, "cache": cache,
++        "cache_seqlens": torch.tensor([0], dtype = torch.int32), "recurrent_states": [rs],
++    })
++    pos = 8
++    for q in steps:
++        out.append(model.forward(ids[:, pos:pos + q], params = {
++            "attn_mode": "flash_attn", "block_table": bt, "cache": cache,
++            "cache_seqlens": torch.tensor([pos], dtype = torch.int32), "recurrent_states": [rs],
++        }).float().cpu())
++        pos += q
++    return out
++
++
++@torch.inference_mode()
++def test_moe_early_issue_matches_late_path(tmp_path, device, monkeypatch):
++    _build_synthetic_nemochonk(tmp_path, dsa_topk = 64, include_mtp = False, include_vision = False)
++    cfg = Config.from_directory(str(tmp_path))
++    model = Model.from_config(cfg)
++    cache = Cache(model, max_num_tokens = 512, max_batch_size = 2, max_history = 4, recurrent_dtype = torch.float)
++    model.load(device = device)
++    try:
++        moes = [b.mlp for b in model.modules if isinstance(getattr(b, "mlp", None), BlockSparseMLP)]
++        assert moes and all(m.alt_residual_channel for m in moes)
++        # Without a CPU split the early path is never taken on its own
++        assert not any(m.can_issue_early(1, {}) for m in moes)
++
++        ids = torch.randint(0, 256, (1, 24), generator = torch.Generator().manual_seed(1), dtype = torch.long)
++        steps = [1, 1, 4, 1, 3]
++        ref = _decode_pass(model, cache, ids, steps)
++
++        calls = {"issue": 0, "consumed": 0}
++        orig_issue = BlockSparseMLP.issue_early
++        orig_forward = BlockSparseMLP.forward
++
++        def issue(self, residual, params):
++            calls["issue"] += 1
++            orig_issue(self, residual, params)
++
++        def forward(self, x, params, out_dtype = None):
++            if "moe_early" in params:
++                calls["consumed"] += 1
++            return orig_forward(self, x, params, out_dtype)
++
++        monkeypatch.setattr(BlockSparseMLP, "can_issue_early", lambda self, rows, params: rows < 32)
++        monkeypatch.setattr(BlockSparseMLP, "cpu_split_submit", lambda self, y, bsz, sel, w: (None, None), raising = False)
++        monkeypatch.setattr(BlockSparseMLP, "issue_early", issue)
++        monkeypatch.setattr(BlockSparseMLP, "forward", forward)
++        early = _decode_pass(model, cache, ids, steps)
++
++        n_decode_moe = len(moes) * (len(steps) + 1)  # the 8-token context pass is decode-size too
++        assert calls["issue"] == n_decode_moe and calls["consumed"] == n_decode_moe
++        for a, b in zip(ref, early):
++            assert torch.equal(a, b)
++    finally:
++        model.unload()
++
++
++def test_moe_early_issue_disabled_by_env(monkeypatch):
++    monkeypatch.setattr(bsm, "_early_issue", False)
++    m = BlockSparseMLP.__new__(BlockSparseMLP)
++    m.alt_residual_channel = True
++    m.cpu_split_first = 16
++    assert not m.can_issue_early(1, {})

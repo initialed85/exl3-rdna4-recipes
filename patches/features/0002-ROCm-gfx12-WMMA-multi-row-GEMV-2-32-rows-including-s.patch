@@ -1,7 +1,7 @@
-From b5052659694d0fe04bc5346fe73b7ca63c37a734 Mon Sep 17 00:00:00 2001
+From 7a02dc43a110e3dd8233c3ddd231b375a2c6c706 Mon Sep 17 00:00:00 2001
 From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 00:47:39 +0530
-Subject: [PATCH 2/6] ROCm: gfx12 WMMA multi-row GEMV (2-32 rows, including
+Subject: [PATCH 02/28] ROCm: gfx12 WMMA multi-row GEMV (2-32 rows, including
  sliced mode)
 
 Add gfx12 WMMA multi-row GEMV kernels (EXL3_GEMV_WMMA=1) supporting 2-32 rows

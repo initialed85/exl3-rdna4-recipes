@@ -1,0 +1,332 @@
+From e4b169125a13cfdf2015968125b3621d5d730dfc Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:10:06 +0530
+Subject: [PATCH 14/28] dflash2: add no_rope_layers, WideResidual block_readout
+ taps, and CPU MoE hot-poll
+
+---
+ exllamav3/architecture/dflash.py      |  47 +++++++----
+ exllamav3/architecture/dflash2.py     |  26 +++++-
+ exllamav3/generator/generator.py      |  21 +++--
+ exllamav3/modules/hyperconnections.py |  10 ++-
+ tests/modules/draft/test_dflash2.py   | 116 ++++++++++++++++++++++++++
+ 5 files changed, 195 insertions(+), 25 deletions(-)
+
+diff --git a/exllamav3/architecture/dflash.py b/exllamav3/architecture/dflash.py
+index 3b46801c..61a8251c 100644
+--- a/exllamav3/architecture/dflash.py
++++ b/exllamav3/architecture/dflash.py
+@@ -97,8 +97,16 @@ class DFlashConfig(Config):
+         # embedding row for mask_token_id
+         self.key_mask_embedding = "mask_embedding" if self.stc.has_tensor("mask_embedding") else None
+ 
+-        # RoPE
++        # RoPE (and optional per-layer NoPE list, e.g. NemoChonk-DFlash2's no_rope_layers: [4])
+         self.rope_settings = self.read_rope_settings_default(RopeStyle.NEOX)
++        raw_no_rope = self.read_cfg(list, ["no_rope_layers", "dflash_config->no_rope_layers"], [])
++        if len(raw_no_rope) == self.num_hidden_layers and all(isinstance(v, bool) for v in raw_no_rope):
++            self.no_rope_layers = {i for i, v in enumerate(raw_no_rope) if v}
++        else:
++            self.no_rope_layers = {int(i) for i in raw_no_rope}
++
++        # Optional tap mode hint (e.g. "block_readout" on WideResidual targets like NemoChonk)
++        self.tap_mode = self.read_cfg(str, ["dflash_config->tap_mode", "tap_mode"], None)
+ 
+         # Vision placeholders
+         self.vision = None
+@@ -108,10 +116,10 @@ class DFlashConfig(Config):
+         """
+         (sliding_window, window_right) for draft layer idx. The reference masks q - k < sw,
+         i.e. self plus sw - 1 past keys; a layer that is not causal within the draft block sees
+-        the same span ahead of the query
++        the same span ahead of the query (or unbounded ahead for full attention).
+         """
+         if self.layer_types[idx] != "sliding_attention":
+-            return -1, 0
++            return -1, 0 if self.is_causal is True else -1
+         causal = True if self.is_causal is None else self.is_causal
+         return self.sliding_window - 1, 0 if causal else self.sliding_window - 1
+ 
+@@ -191,19 +199,24 @@ def dflash_update_kv_from_target(
+         k = k.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
+         v = v.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
+ 
+-        # Apply rope and norm to k
+-        k, _ = layer.rope.apply(
+-            k, None,
+-            0,
+-            cache_seqlens,
+-            None,
+-            True,
+-            layer.k_norm_tensor if k_norm_ctx is None else k_norm_ctx.weight.data,
+-            None,
+-            layer.norm_eps,
+-            layer.norm_constant_bias,
+-            None,
+-        )
++        # Apply rope and norm to k (NoPE layers still apply k_norm without RoPE rotation)
++        if layer.rope is not None:
++            k, _ = layer.rope.apply(
++                k, None,
++                0,
++                cache_seqlens,
++                None,
++                True,
++                layer.k_norm_tensor if k_norm_ctx is None else k_norm_ctx.weight.data,
++                None,
++                layer.norm_eps,
++                layer.norm_constant_bias,
++                None,
++            )
++        elif k_norm_ctx is not None:
++            k = k_norm_ctx.forward(k, params, out_dtype = torch.half)
++        elif layer.k_norm is not None:
++            k = layer.k_norm.forward(k, params, out_dtype = torch.half)
+ 
+         if isinstance(layer, SlidingAttention):
+             assert ring_plan is not None, "DFlash draft with sliding-window states needs the draft's recurrent states"
+@@ -266,7 +279,7 @@ class DFlashModel(Model):
+                 head_dim = config.head_dim,
+                 num_q_heads = config.num_q_heads,
+                 num_kv_heads = config.num_kv_heads,
+-                rope_settings = config.rope_settings,
++                rope_settings = None if idx in config.no_rope_layers else config.rope_settings,
+                 key_q = "q_proj",
+                 key_k = "k_proj",
+                 key_v = "v_proj",
+diff --git a/exllamav3/architecture/dflash2.py b/exllamav3/architecture/dflash2.py
+index 4b61322d..34721397 100644
+--- a/exllamav3/architecture/dflash2.py
++++ b/exllamav3/architecture/dflash2.py
+@@ -132,7 +132,7 @@ class DFlash2Model(Model):
+                 head_dim = config.head_dim,
+                 num_q_heads = config.num_q_heads,
+                 num_kv_heads = config.num_kv_heads,
+-                rope_settings = config.rope_settings,
++                rope_settings = None if idx in config.no_rope_layers else config.rope_settings,
+                 key_q = "q_proj",
+                 key_k = "k_proj",
+                 key_v = "v_proj",
+@@ -301,6 +301,30 @@ class DFlash2Model(Model):
+         elif any(not 0 <= layer_id < target.config.num_hidden_layers
+                  for layer_id in self.config.target_layer_ids):
+             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
++        elif getattr(self.config, "tap_mode", None) == "block_readout":
++            from ..modules import TransformerBlock, WideResidual
++            blocks = {
++                m.layer_idx: m for m in target.modules
++                if isinstance(m, TransformerBlock) and m.layer_idx is not None
++            }
++            if blocks and any(isinstance(b.attn_hc, WideResidual) for b in blocks.values()):
++                norm_keys = set()
++                last_idx = target.config.num_hidden_layers - 1
++                final_norm = target.modules[target.logit_layer_idx - 1] if target.logit_layer_idx > 0 else None
++                for layer_id in self.config.target_layer_ids:
++                    if layer_id == last_idx:
++                        if not isinstance(final_norm, RMSNorm):
++                            raise ValueError("DFlash2 block_readout: target has no final RMSNorm before lm_head")
++                        norm_keys.add(final_norm.key)
++                    else:
++                        nxt = blocks.get(layer_id + 1)
++                        if nxt is None or not isinstance(nxt.attn_norm, RMSNorm):
++                            raise ValueError(f"DFlash2 block_readout: target layer {layer_id + 1} has no attention RMSNorm")
++                        norm_keys.add(nxt.attn_norm.key)
++                verifier = {
++                    "export_state_layers": set(),
++                    "export_state_norm_keys": norm_keys,
++                }
+         return verifier, embed_modules
+ 
+ 
+diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
+index 9cdf4b9d..fa6b9cc6 100644
+--- a/exllamav3/generator/generator.py
++++ b/exllamav3/generator/generator.py
+@@ -874,20 +874,29 @@ class Generator:
+             self._sparse_flag = self.sparse_head.round_flag()
+             round_start = time.perf_counter()
+         if self.draft_model and draft_window > 0:
+-            if self.solospec_draft:
+-                draft_tokens = self.iterate_draftmodel_solospec_gen(results, draft_window)
+-            elif self.dflash_draft:
+-                draft_tokens = self.iterate_draftmodel_dflash_gen(results, draft_window)
+-            elif self.mtp_draft:
++            if self.mtp_draft:
+                 # The main model's CPU MoE worker stays hot through the draft, the head's until it ends
+                 set_moe_cpu_hot(self.model.config, text = True, draft = True)
+                 draft_tokens = self.iterate_draftmodel_mtp_gen(results, draft_window)
+                 set_moe_cpu_hot(self.model.config, text = True, draft = False)
+             else:
+-                draft_tokens = self.iterate_draftmodel_gen(results, draft_window)
++                if _DECODE_HOT and not self._decode_hot:
++                    # Keep the main model's CPU MoE worker hot-polling across non-MTP drafts
++                    # (DFlash/DFlash2, SoloSpec, AR draft) so verify does not pay OS wakeup latency
++                    set_moe_cpu_hot(self.model.config, text = True, draft = False)
++                    self._decode_hot = True
++                if self.solospec_draft:
++                    draft_tokens = self.iterate_draftmodel_solospec_gen(results, draft_window)
++                elif self.dflash_draft:
++                    draft_tokens = self.iterate_draftmodel_dflash_gen(results, draft_window)
++                else:
++                    draft_tokens = self.iterate_draftmodel_gen(results, draft_window)
+ 
+         # Generation with n-gram draft
+         elif self.ngram_match_min:
++            if _DECODE_HOT and not self._decode_hot:
++                set_moe_cpu_hot(self.model.config, text = True, draft = False)
++                self._decode_hot = True
+             draft_tokens = self.iterate_ngram_gen(results)
+ 
+         # Regular generation
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index e31f469a..5c445744 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -1295,7 +1295,7 @@ class WideResidual(Module):
+         """(weight, eps, constant_bias, constant_scale) when the RMSNorm can run inside wr_site, else None"""
+         if not (
+             isinstance(norm, RMSNorm) and not norm.span_heads and norm.groups == 1 and
+-            not norm.skip_mm_embeddings and norm.key not in params.get("export_state_norm_keys", ()) and
++            not norm.skip_mm_embeddings and
+             (norm.weight is None or (norm.weight.device == dev and norm.weight.numel() == D and
+                                      norm.weight.dtype in (torch.half, torch.bfloat16) and
+                                      norm.weight.is_contiguous() and (norm.weight.data_ptr() & 7) == 0))
+@@ -1374,6 +1374,14 @@ class WideResidual(Module):
+         ext.wr_site(*call)
+         if matched_pend:
+             params.pop("hc_pending", None)
++        export_keys = params.get("export_state_norm_keys")
++        if export_keys:
++            for (_, nm), out in zip(reads, outs):
++                if nm is not None and nm.key in export_keys:
++                    states = params.get("export_states")
++                    if states is None:
++                        states = params["export_states"] = []
++                    states.append(out.half())
+         return tuple(outs) if second is not None else outs[0]
+ 
+     @override
+diff --git a/tests/modules/draft/test_dflash2.py b/tests/modules/draft/test_dflash2.py
+index dde43b1f..649946d8 100644
+--- a/tests/modules/draft/test_dflash2.py
++++ b/tests/modules/draft/test_dflash2.py
+@@ -586,3 +586,119 @@ def test_selector_host_codebooks_parity_and_export(device, monkeypatch):
+     out_fb, conf_fb = sel_fb.walk_block(state[:, 1:], logits[:, 1:], anchor, return_confidence = True)
+     assert torch.equal(out_v, out_fb) and torch.equal(conf_v, conf_fb)
+ 
++
++@pytest.mark.nogpu
++def test_block_window_full_attention_respects_is_causal():
++    from exllamav3.architecture.dflash import DFlashConfig
++    cfg = object.__new__(DFlashConfig)
++    cfg.layer_types = ["sliding_attention", "full_attention"]
++    cfg.sliding_window = 4096
++
++    cfg.is_causal = False
++    assert cfg.block_window(0) == (4095, 4095)
++    assert cfg.block_window(1) == (-1, -1)
++
++    cfg.is_causal = True
++    assert cfg.block_window(0) == (4095, 0)
++    assert cfg.block_window(1) == (-1, 0)
++
++    cfg.is_causal = None
++    assert cfg.block_window(0) == (4095, 0)
++    assert cfg.block_window(1) == (-1, -1)
++
++
++@pytest.mark.nogpu
++def test_block_readout_resolves_wide_residual_norm_keys():
++    from exllamav3.modules import RMSNorm, TransformerBlock, WideResidual
++
++    blocks = []
++    for i in range(4):
++        b = object.__new__(TransformerBlock)
++        b.layer_idx = i
++        b.attn_hc = object.__new__(WideResidual)
++        nm = object.__new__(RMSNorm)
++        nm.key = f"model.layers.{i}.attention_norm"
++        b.attn_norm = nm
++        blocks.append(b)
++    final_norm = object.__new__(RMSNorm)
++    final_norm.key = "model.norm"
++    class _Target:
++        pass
++    target = _Target()
++    target.loaded_tp = False
++    target.logit_layer_idx = len(blocks) + 2
++    target.config = SimpleNamespace(vocab_size = 16, hidden_size = 32, num_hidden_layers = 4)
++    target.modules = [object(), *blocks, final_norm, object()]
++    m = object.__new__(DFlash2Model)
++    m.config = SimpleNamespace(
++        vocab_size = 16, hidden_size = 32, mask_token_id = 0,
++        target_layer_ids = [0, 2, 3], tap_mode = "block_readout",
++    )
++    m.draft_verifier_params = {}
++    m.input_layer = SimpleNamespace(embed_modules = 1, attached_model = None)
++    m.attach_to(target)
++    assert m.draft_verifier_params["export_state_layers"] == set()
++    assert m.draft_verifier_params["export_state_norm_keys"] == {
++        "model.layers.1.attention_norm",
++        "model.layers.3.attention_norm",
++        "model.norm",
++    }
++
++
++@pytest.mark.nogpu
++def test_nope_layer_applies_k_norm_in_update_kv():
++    from exllamav3.architecture.dflash import dflash_update_kv_from_target
++
++    called = {"k_norm": False, "cache": None}
++
++    class _Id:
++        def forward(self, x, params, out_dtype = None):
++            return x
++
++    class _KNorm:
++        def forward(self, x, params, out_dtype = None):
++            called["k_norm"] = True
++            return x * 2.0
++
++    class _Cache:
++        def update_layer_direct(self, layer_idx, cs, bt, k, v, n, off):
++            called["cache"] = (layer_idx, k.clone(), v.clone(), n)
++
++    layer = SimpleNamespace(
++        layer_idx = 4, device = torch.device("cpu"),
++        num_kv_heads = 2, head_dim = 4, rope = None,
++        k_proj = _Id(), v_proj = _Id(), k_norm = _KNorm(),
++    )
++    model = SimpleNamespace(
++        config = SimpleNamespace(target_layer_ids = [0]),
++        input_layer = SimpleNamespace(device = torch.device("cpu"), proj = _Id(), norm = _Id()),
++        attn_modules = [layer],
++    )
++    tap = torch.ones((1, 3, 8), dtype = torch.half)
++    params = {"block_table": torch.zeros((1, 1), dtype = torch.int32), "cache_seqlens": torch.zeros(1, dtype = torch.int32)}
++    dflash_update_kv_from_target(model, [tap], _Cache(), params)
++    assert called["k_norm"] is True
++    assert called["cache"][0] == 4
++    assert torch.all(called["cache"][1] == 2.0)
++
++
++def test_wr_site_fused_read_exports_norm_keys(device):
++    from exllamav3.modules import RMSNorm, WideResidual
++
++    torch.manual_seed(7)
++    wr = WideResidual(None, "wr", hc_mult = 3, use_write = True)
++    wr.read_logit = torch.tensor([0.5, -0.3, 0.2], device = device)
++    wr.write_logit = torch.zeros(3, device = device)
++    wr.retention_logit = torch.zeros(3, device = device)
++    wr._precompute()
++
++    nm = RMSNorm(None, "model.layers.1.attention_norm", rms_norm_eps = 1e-5)
++    nm.weight = torch.ones(128, dtype = torch.half, device = device)
++
++    streams = torch.randn(1, 4, 3, 128, dtype = torch.float32, device = device)
++    params = {"export_state_norm_keys": {"model.layers.1.attention_norm"}}
++    _, _, y, normed = wr.mix_norm(streams, params, nm)
++    assert normed is True
++    assert "export_states" in params and len(params["export_states"]) == 1
++    torch.testing.assert_close(params["export_states"][0], y.half())
++

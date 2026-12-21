@@ -1,29 +1,31 @@
 #!/bin/bash
-# Serve Qwen4-35B-A3B (default), Qwen3.8-27B, Inkling 2 Mini or Muse-Glimmer-1.5-30B with this recipe's container on
-# any Linux with an RX 9070 / 9070 XT.
+# Serve Qwen4-35B-A3B (default), NemoChonk-Nano-95B-A7B, Qwen3.8-27B, Inkling 2 Mini or Muse-Glimmer-1.5-30B with
+# this recipe's container on any Linux with an RX 9070 / 9070 XT.
 # Needs Docker or Podman and the amdgpu kernel driver (in every current distro kernel), not ROCm or Python.
 #
-#   container/run.sh                download Qwen4-35B-A3B on first use (~39.6 GB, 256k shared context, 4 slots), then
-#                                   serve on http://127.0.0.1:8096/v1. Keeps half of its routed experts in system RAM
-#                                   (32 GB) and reads a 20.8 GB n-gram table from MODELS as it runs, so keep MODELS on an SSD
-#   CTX=1m container/run.sh         Qwen4-35B-A3B native 1M context preset (1024k Q4 KV, BATCH=1, SPLIT=240, VISION=0)
-#   SPLIT=160 container/run.sh      Qwen4 next to a desktop (~1.9 GB VRAM held): 32 more experts per layer on CPU
-#   MODEL=qwen38 container/run.sh   Qwen3.8-27B instead (~14.3 GB, 16 GB RAM, 96k default / CTX=128k; alias: MODEL=qwen)
-#   MODEL=inkling container/run.sh  Inkling 2 Mini instead (~13.3 GB, 16 GB RAM, 128k context; CTX works the same)
-#   MODEL=glimmer container/run.sh  Muse-Glimmer-1.5-30B 3.0 bpw instead (~16.3 GB, 16 GB RAM, 256k, 2 slots; alias:
-#                                   MODEL=glimmer30); MODEL=glimmer35 for 3.5 bpw (~17.9 GB, 128k, higher precision)
-#   container/run.sh logs           follow the server log
+#   container/run.sh                  download Qwen4-35B-A3B on first use (~39.6 GB, 256k shared context, 4 slots), then
+#                                     serve on http://127.0.0.1:8096/v1. Keeps half of its routed experts in system RAM
+#                                     (32 GB) and reads a 20.8 GB n-gram table from MODELS as it runs, so keep MODELS on an SSD
+#   CTX=1m container/run.sh           Qwen4-35B-A3B native 1M context preset (1024k Q4 KV, BATCH=1, SPLIT=240, VISION=0)
+#   SPLIT=160 container/run.sh        Qwen4 next to a desktop (~1.9 GB VRAM held): 32 more experts per layer on CPU
+#   MODEL=nemochonk container/run.sh  NemoChonk-Nano-95B-A7B EXL3 SC2.60bpw (~31.7 GB, 32 GB RAM, 256k, 2 slots, MTP dyn3)
+#   MODEL=qwen38 container/run.sh     Qwen3.8-27B instead (~14.3 GB, 16 GB RAM, 96k default / CTX=128k; alias: MODEL=qwen)
+#   MODEL=inkling container/run.sh    Inkling 2 Mini instead (~13.3 GB, 16 GB RAM, 128k context; CTX works the same)
+#   MODEL=glimmer container/run.sh    Muse-Glimmer-1.5-30B 3.0 bpw instead (~16.3 GB, 16 GB RAM, 256k, 2 slots; alias:
+#                                     MODEL=glimmer30); MODEL=glimmer35 for 3.5 bpw (~17.9 GB, 128k, higher precision)
+#   container/run.sh logs             follow the server log
 #   container/run.sh stop
 #
-# Environment: MODEL (qwen4, qwen38/qwen, inkling, glimmer/glimmer30 or glimmer35, default qwen4), CTX (context; default
-# the config's 256k for qwen4 with CTX=1m for the native 1M preset, 96k for qwen38, 128k for inkling and glimmer35, 256k
-# for glimmer), BATCH (requests decoded together; default 4 for qwen4, 3 for qwen38/inkling, 2 for glimmer/glimmer35),
-# VISION=0|1 (Qwen4 and Muse-Glimmer: vision tower on/off, default 1, off in CTX=1m), DRAFT=mtp (Qwen4 and Inkling:
-# the model's own MTP head instead of the DFlash2 drafter; Inkling next to a light desktop: BATCH=1 CTX=64k or
-# DRAFT=mtp BATCH=1), DRAFT=none (Qwen4 and Muse-Glimmer: no drafting), SPLIT (Qwen4: experts per layer kept on the
-# CPU, 0-255, default 128, 240 in CTX=1m), NGRAM_RAM=1 (Qwen4: load the n-gram table into system RAM instead of reading
-# it from disk; needs 48-64 GB RAM), PINNED=1 (Qwen4: pinned host arena on bare-metal hosts; default 0 uses
-# MADV_HUGEPAGE hugepages, faster coding decode on stock kernels and container-safe), IMAGE (default below),
+# Environment: MODEL (qwen4, nemochonk, qwen38/qwen, inkling, glimmer/glimmer30 or glimmer35, default qwen4), CTX
+# (context; default the config's 256k for qwen4/nemochonk/glimmer, with CTX=1m for Qwen4's native 1M preset, 96k for
+# qwen38, 128k for inkling and glimmer35), BATCH (requests decoded together; default 4 for qwen4, 3 for qwen38/inkling,
+# 2 for glimmer/glimmer35/nemochonk), VISION=0|1 (Qwen4, Muse-Glimmer and NemoChonk: vision tower on/off, default 1, off
+# in CTX=1m), DRAFT (Qwen4/Inkling: mtp|dflash2|none; Muse-Glimmer: dflash2|none; NemoChonk: mtp|mtp-d2|mtp-d1|dflash2|dflash2-bf16|none),
+# SPLIT (experts per layer kept on CPU: 0-255 for Qwen4 [default 128, 240 in CTX=1m]; 0-511 for NemoChonk [default 368,
+# 352 for CTX=128k]), CHUNK (NemoChonk prefill chunk size, 256-8192, default 2048), BALANCE=0|1 (NemoChonk heterogeneous
+# split balancing when expert stats exist, default 1), NGRAM_RAM=1 (Qwen4: load the n-gram table into system RAM instead
+# of reading it from disk; needs 48-64 GB RAM), PINNED=1 (Qwen4/NemoChonk: pinned host arena on bare-metal hosts;
+# default 0 uses MADV_HUGEPAGE hugepages, faster coding decode on stock kernels and container-safe), IMAGE (default below),
 # MODELS (default ~/.cache/exl3-rdna4/models), PORT (default 8096),
 # CT=docker|podman (default: whichever works, Docker first), NO_TRIAGE=1 (don't offer ./triage.sh on failure),
 # ALLOW_NOT_STOCK=1 (don't ask before serving on an undervolted or power-limited card),
@@ -40,9 +42,9 @@ MODEL=$MODEL_RAW
 [ "$MODEL" = qwen38 ] && MODEL=qwen
 [ "$MODEL" = glimmer30 ] && MODEL=glimmer
 case $MODEL in
-    qwen4 | inkling | glimmer | glimmer35) CTX=${CTX:-} ;;
+    qwen4 | inkling | glimmer | glimmer35 | nemochonk) CTX=${CTX:-} ;;
     qwen) CTX=${CTX:-96k} ;;
-    *) echo "run.sh: MODEL should be qwen4, qwen38 (or qwen), inkling, glimmer or glimmer35, not $MODEL_RAW" >&2; exit 2 ;;
+    *) echo "run.sh: MODEL should be qwen4, nemochonk, qwen38 (or qwen), inkling, glimmer or glimmer35, not $MODEL_RAW" >&2; exit 2 ;;
 esac
 NAME=exl3-rdna4
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -78,14 +80,22 @@ esac
 # server that is already running
 bad() { echo "run.sh: $*" >&2; exit 2; }
 if [ "$MODEL" != qwen4 ]; then
-    for v in SPLIT NGRAM_RAM PINNED; do
-        [ -z "${!v:-}" ] || bad "$v only applies to MODEL=qwen4, not MODEL=$MODEL_RAW"
-    done
-    case $MODEL in
-        glimmer | glimmer35) ;;
-        *) [ -z "${VISION:-}" ] || bad "VISION only applies to MODEL=qwen4, glimmer or glimmer35, not MODEL=$MODEL_RAW" ;;
-    esac
+    [ -z "${NGRAM_RAM:-}" ] || bad "NGRAM_RAM only applies to MODEL=qwen4, not MODEL=$MODEL_RAW"
 fi
+if [ "$MODEL" != qwen4 ] && [ "$MODEL" != nemochonk ]; then
+    for v in SPLIT PINNED; do
+        [ -z "${!v:-}" ] || bad "$v only applies to MODEL=qwen4 or nemochonk, not MODEL=$MODEL_RAW"
+    done
+fi
+if [ "$MODEL" != nemochonk ]; then
+    for v in CHUNK BALANCE; do
+        [ -z "${!v:-}" ] || bad "$v only applies to MODEL=nemochonk, not MODEL=$MODEL_RAW"
+    done
+fi
+case $MODEL in
+    qwen4 | glimmer | glimmer35 | nemochonk) ;;
+    *) [ -z "${VISION:-}" ] || bad "VISION only applies to MODEL=qwen4, glimmer, glimmer35 or nemochonk, not MODEL=$MODEL_RAW" ;;
+esac
 # serve/run_tabby_glimmer.sh's QUANT is MODEL here, so it can't silently pick the other quant
 [ -z "${QUANT:-}" ] || bad "QUANT isn't a container/run.sh setting; use MODEL=glimmer (3.0 bpw) or MODEL=glimmer35 (3.5 bpw)"
 case $MODEL:${DRAFT:-} in
@@ -97,6 +107,8 @@ case $MODEL:${DRAFT:-} in
     qwen4:*) bad "DRAFT should be mtp, none or dflash2 (the default) for MODEL=qwen4, not $DRAFT" ;;
     glimmer: | glimmer:dflash2 | glimmer:none | glimmer35: | glimmer35:dflash2 | glimmer35:none) ;;
     glimmer:* | glimmer35:*) bad "DRAFT should be none or dflash2 (the default) for MODEL=$MODEL_RAW, not $DRAFT" ;;
+    nemochonk: | nemochonk:mtp | nemochonk:mtp-d2 | nemochonk:mtp-d1 | nemochonk:dflash2 | nemochonk:dflash2-bf16 | nemochonk:none) ;;
+    nemochonk:*) bad "DRAFT should be mtp (default), mtp-d2, mtp-d1, dflash2, dflash2-bf16 or none for MODEL=nemochonk, not $DRAFT" ;;
 esac
 if [ -n "${CTX:-}" ]; then
     if [ "$MODEL" = qwen4 ] && { [ "$CTX" = 1m ] || [ "$CTX" = 1M ]; }; then
@@ -106,7 +118,7 @@ if [ -n "${CTX:-}" ]; then
         [[ $CTX =~ ^[1-9][0-9]{0,5}[kK]$ ]] && [ "${CTX%[kK]}" -ge 4 ] ||
             bad "CTX should look like 96k or 128k (at least 4k, with the k; or 1m for MODEL=qwen4), not $CTX"
         case $MODEL in
-            qwen4 | glimmer | glimmer35)
+            qwen4 | glimmer | glimmer35 | nemochonk)
                 [ "${CTX%[kK]}" -le 1024 ] || bad "CTX for MODEL=$MODEL_RAW should be at most 1024k (its native context), not $CTX" ;;
         esac
     fi
@@ -115,15 +127,27 @@ if [ -n "${BATCH:-}" ]; then
     [[ $BATCH =~ ^[1-9][0-9]{0,1}$ ]] && [ "$BATCH" -le 64 ] || bad "BATCH should be a number of requests from 1 to 64, not $BATCH"
 fi
 if [ -n "${SPLIT:-}" ]; then
-    [[ $SPLIT =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$SPLIT" -le 255 ] ||
-        bad "SPLIT should be a number of experts from 0 to 255 (at least one of the 256 stays on the GPU), not $SPLIT"
+    if [ "$MODEL" = nemochonk ]; then
+        [[ $SPLIT =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$SPLIT" -le 511 ] ||
+            bad "SPLIT should be a number of experts from 0 to 511 (at least one of the 512 stays on the GPU), not $SPLIT"
+    else
+        [[ $SPLIT =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$SPLIT" -le 255 ] ||
+            bad "SPLIT should be a number of experts from 0 to 255 (at least one of the 256 stays on the GPU), not $SPLIT"
+    fi
+fi
+if [ -n "${CHUNK:-}" ]; then
+    [[ $CHUNK =~ ^[1-9][0-9]{0,4}$ ]] && [ "$CHUNK" -ge 256 ] && [ "$CHUNK" -le 8192 ] ||
+        bad "CHUNK should be a prefill chunk size from 256 to 8192 (e.g. 1024, 2048, 4096), not $CHUNK"
 fi
 case ${NGRAM_RAM:-} in '' | 0 | 1) ;; *) bad "NGRAM_RAM should be 0 or 1, not $NGRAM_RAM" ;; esac
 case ${PINNED:-} in '' | 0 | 1) ;; *) bad "PINNED should be 0 or 1, not $PINNED" ;; esac
 case ${VISION:-} in '' | 0 | 1) ;; *) bad "VISION should be 0 or 1, not $VISION" ;; esac
+case ${BALANCE:-} in '' | 0 | 1) ;; *) bad "BALANCE should be 0 or 1, not $BALANCE" ;; esac
 model_args=()
 if [ "$MODEL" = qwen4 ]; then
     model_args=(${SPLIT:+-e "SPLIT=$SPLIT"} ${NGRAM_RAM:+-e "NGRAM_RAM=$NGRAM_RAM"} ${PINNED:+-e "PINNED=$PINNED"} ${VISION:+-e "VISION=$VISION"})
+elif [ "$MODEL" = nemochonk ]; then
+    model_args=(${SPLIT:+-e "SPLIT=$SPLIT"} ${CHUNK:+-e "CHUNK=$CHUNK"} ${PINNED:+-e "PINNED=$PINNED"} ${VISION:+-e "VISION=$VISION"} ${BALANCE:+-e "BALANCE=$BALANCE"})
 elif [ "$MODEL" = glimmer ] || [ "$MODEL" = glimmer35 ]; then
     model_args=(${VISION:+-e "VISION=$VISION"})
 fi
@@ -324,6 +348,52 @@ elif [ "$MODEL" = glimmer ] || [ "$MODEL" = glimmer35 ]; then
         echo "downloading $dl_desc into $MODELS (about ${dl_size} GB)"
         "$CT" run --rm "${user_args[@]}" -v "$MODELS:/models" "$IMAGE" download "$dl_target" || die "the model download failed (rerun to resume)"
     fi
+elif [ "$MODEL" = nemochonk ]; then
+    mem_gib=$(awk '$1 == "MemTotal:" {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null || echo)
+    if [ -n "$mem_gib" ] && [ "$mem_gib" -lt 28 ]; then
+        echo "warning: this machine has ${mem_gib} GiB of RAM; NemoChonk keeps 368/512 experts in RAM (~24-28.5 GiB RSS)" \
+             "and requires 32 GB RAM minimum. Use MODEL=glimmer, MODEL=qwen38 or MODEL=inkling on 16 GB RAM." >&2
+    fi
+    ensure_image
+    has_nemochonk() {
+        local err rc=0
+        err=$("$CT" run --rm --entrypoint sh "$IMAGE" -c \
+            '[ -f "$1" ] && [ -f "$2" ] && [ -f "$3" ] && grep -q "^  model_name: NemoChonk-Nano-95B-A7B-EXL3-SC2.60bpw$" "$1"' \
+            has_nemochonk /opt/recipe/container/config.nemochonk.yml \
+            /opt/recipe/tabbyAPI/templates/nemochonk-low-default.jinja \
+            /opt/recipe/serve/run_tabby_nemochonk.sh 2>&1 >/dev/null) || rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        [ "$rc" -eq 1 ] && [ -z "$err" ] && return 1
+        die "failed to inspect $IMAGE with $CT (exit $rc): ${err:-no output}"
+    }
+    if ! has_nemochonk; then
+        if ! $image_pulled; then
+            echo "the local image predates NemoChonk-Nano-95B-A7B support; pulling $IMAGE"
+            "$CT" pull "$IMAGE" || die "couldn't pull $IMAGE"
+        fi
+        has_nemochonk || die "$IMAGE has no NemoChonk-Nano-95B-A7B support (container/config.nemochonk.yml); set IMAGE to a newer build"
+    fi
+    nc=$MODELS/NemoChonk-Nano-95B-A7B-EXL3-SC2.60bpw
+    if ! grep -qF turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3@e92fe3db7ecb052d952d619c8f533dbe530f6a40 "$nc/.download-complete" 2>/dev/null ||
+       [ ! -f "$nc/config.json" ]; then
+        free_gb=$(df -BG --output=avail "$MODELS" 2>/dev/null | tail -1 | tr -dc 0-9)
+        if [ -n "$free_gb" ] && [ "$free_gb" -lt 34 ]; then
+            echo "warning: ${free_gb} GB free in $MODELS; the NemoChonk download is about 31.7 GB (less if resuming)" >&2
+        fi
+        echo "downloading NemoChonk-Nano-95B-A7B EXL3 SC2.60bpw into $MODELS (about 31.7 GB)"
+        "$CT" run --rm "${user_args[@]}" -v "$MODELS:/models" "$IMAGE" download nemochonk || die "the model download failed (rerun to resume)"
+    fi
+    if [ "${DRAFT:-}" = dflash2-bf16 ]; then
+        ncd=$MODELS/draft/NemoChonk-Nano-95B-A7B-DFlash2-bf16
+        if ! grep -qF TensorFold/NemoChonk-Nano-95B-A7B-DFlash2@58774b4a72a121a0ed1dfdb33de1504649b11a3f "$ncd/.download-complete" 2>/dev/null ||
+           [ ! -f "$ncd/config.json" ]; then
+            echo "downloading NemoChonk BF16 DFlash2 drafter into $MODELS/draft (about 1.84 GB)"
+            "$CT" run --rm "${user_args[@]}" -v "$MODELS:/models" "$IMAGE" download nemochonk-draft || die "the drafter download failed (rerun to resume)"
+        fi
+    elif [ "${DRAFT:-}" = dflash2 ]; then
+        [ -f "$MODELS/draft/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw/config.json" ] ||
+            die "DRAFT=dflash2 needs a local 4.0 bpw EXL3 requant at $MODELS/draft/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw (run setup/download_models.sh nemochonk-draft && setup/requant_draft.sh nemochonk on a host install, or use default DRAFT=mtp)"
+    fi
 elif [ ! -f "$MODELS/Qwen3.8-27B-EXL3-SC3.0bpw-H4/.download-complete" ] ||
      [ ! -f "$MODELS/draft/Qwen3.8-27B-DFlash2-EXL3-3.0bpw/.download-complete" ]; then
     echo "downloading Qwen3.8-27B and its drafter into $MODELS (about 14.3 GB)"
@@ -350,9 +420,10 @@ case $MODEL in
     glimmer) want=Muse-Glimmer-1.5-30B-EXL3-3.0bpw polls=120 ;;
     glimmer35) want=Muse-Glimmer-1.5-30B-EXL3-3.5bpw polls=120 ;;
     qwen4) want=Qwen4-35B-A3B-EXL3-3.65bpw polls=200 ;;
+    nemochonk) want=NemoChonk-Nano-95B-A7B-EXL3-SC2.60bpw polls=200 ;;
     *) want=Qwen3.8-27B-EXL3-SC3.0bpw-H4 polls=120 ;;
 esac
-if [ "$MODEL" = qwen4 ]; then
+if [ "$MODEL" = qwen4 ] || [ "$MODEL" = nemochonk ]; then
     echo "starting $NAME ($CT, $MODEL, ${CTX:-default} context); loading takes a few minutes from a cold disk cache"
 else
     echo "starting $NAME ($CT, $MODEL, ${CTX:-default} context); loading the model takes a minute or two"

@@ -1,0 +1,376 @@
+From d0248cede46b97a7371dd341aec499837c93f88c Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:45:12 +0530
+Subject: [PATCH 08/28] CPU MoE split: fold the ROCm flag kernels into the
+ issue and collect launches
+
+On ROCm the decode-size split handoff runs its flags as one-thread kernels
+(the stream memops do not order the zero-copy slot traffic reliably there):
+consumed wait, issue, data-ready write, then done wait, collect, consumed
+write. That is six launches per split layer per step, 168 on NemoChonk.
+
+With the stream memops off and 64-bit flags, the issue kernel now waits on
+the slot's consumed flag itself and publishes data-ready after a block-wide
+barrier behind every thread's system fence. The collect runs as one block
+that waits for done, folds the partial in and publishes consumed the same
+way. Same system-scope acquire / release as the flag kernels, two launches
+per layer instead of six. EXL3_MOE_FUSE_FLAGS=0 keeps the separate kernels.
+The Python-facing moe_split_issue / moe_split_collect_add are unchanged.
+
+NemoChonk SC2.60bpw NO_DRAFT, SPLIT=368, static placement (together with the
+shared-add fold that follows): 83.0 -> 86.4 tok/s, greedy output identical.
+MTP d3 bs1/bs2 runs clean.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ exllamav3/exllamav3_ext/cpu/moe_handoff.cu |  26 +++
+ exllamav3/exllamav3_ext/routing.cu         | 178 ++++++++++++++++++++-
+ exllamav3/exllamav3_ext/routing.cuh        |  36 +++++
+ 3 files changed, 236 insertions(+), 4 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_handoff.cu b/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
+index 9f9c66ba..15ce840b 100644
+--- a/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
++++ b/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
+@@ -240,6 +240,21 @@ inline void flag_wait_on(cudaStream_t stream, uintptr_t flag, int64_t value, uin
+         reinterpret_cast<moe_flag_t*>(flag), static_cast<moe_flag_t>(value), reinterpret_cast<uint32_t*>(abort_flag));
+ }
+ 
++// Flag-kernel mode (the stream memops off or unavailable, 64-bit flags): fold the flag wait / write into the
++// issue and collect launches instead of running each as its own one-thread kernel, four launches fewer per
++// split layer per step. EXL3_MOE_FUSE_FLAGS=0 keeps the separate flag kernels
++inline bool flags_fold()
++{
++#if MOE_FLAG_BITS == 64
++    static const bool enabled = []() { const char* e = getenv("EXL3_MOE_FUSE_FLAGS"); return !(e && e[0] == '0'); }();
++    if (!enabled) return false;
++    MemOps& m = memops();
++    return !(m.resolved && g_memops_enabled.load(std::memory_order_relaxed) && g_memops_ok.load(std::memory_order_relaxed));
++#else
++    return false;
++#endif
++}
++
+ } // namespace
+ 
+ bool exl3_moe_split_issue_fused
+@@ -286,6 +301,12 @@ bool exl3_moe_split_issue_fused
+ 
+     const at::cuda::OptionalCUDAGuard device_guard(y.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream(y.get_device()).stream();
++    if (flags_fold())
++    {
++        moe_split_issue_flags(sel, map, hist, y, w, h_sel_ptr, h_x_ptr, h_w_ptr, dev_count, slot, hi, first_cpu,
++                              consumed_flag, prev_seq, data_ready_flag, seq, abort_flag);
++        return true;
++    }
+     if (prev_seq) flag_wait_on(stream, consumed_flag, prev_seq, abort_flag);
+     moe_split_issue(sel, map, hist, y, w, h_sel_ptr, h_x_ptr, h_w_ptr, dev_count, slot, hi, first_cpu);
+     flag_write_on(stream, data_ready_flag, seq);
+@@ -307,6 +328,11 @@ void exl3_moe_split_collect_fused
+ {
+     const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream(final_out.get_device()).stream();
++    if (flags_fold())
++    {
++        moe_split_collect_add_flags(final_out, h_out_ptr, dev_count, slot, ho, done_flag, seq, consumed_flag, abort_flag);
++        return;
++    }
+     flag_wait_on(stream, done_flag, seq, abort_flag);
+     moe_split_collect_add(final_out, h_out_ptr, dev_count, slot, ho);
+     // Consumption is published AFTER the readback on this same stream: the slot's next tenant
+diff --git a/exllamav3/exllamav3_ext/routing.cu b/exllamav3/exllamav3_ext/routing.cu
+index 9776ed4c..2bb5746a 100644
+--- a/exllamav3/exllamav3_ext/routing.cu
++++ b/exllamav3/exllamav3_ext/routing.cu
+@@ -7,6 +7,7 @@
+ #include "util.cuh"
+ #include "reduction.cuh"
+ #include "hgemm.cuh"
++#include "ptx.cuh"
+ #if defined(USE_ROCM)
+     #include "rocm/routing_gemv_rdna.cuh"
+ #endif
+@@ -1535,6 +1536,40 @@ void moe_split_map
+ // tail). dev_count[slot] tells the collect kernel whether the worker produced anything. With
+ // `map`, also translates sel to physical slots in place and bumps the hit histogram (the
+ // dynamic-placement duties of moe_split_map)
++// Flag-kernel mode of the CPU split handoff (ROCm, where the stream memops are off): the flag wait and
++// write that otherwise run as their own one-thread kernels around the issue and collect launches fold into
++// them. Same system-scope acquire / release as moe_flag_wait_kernel / moe_flag_write_kernel; a block-wide
++// barrier after every thread's system fence stands in for the kernel boundary that used to order the slot
++// traffic against the flag
++#define MOE_SPLIT_WAIT_TIMEOUT_NS 30000000000ull
++
++__device__ __forceinline__ void moe_split_flag_wait(const uint64_t* flag, uint64_t value, uint32_t* abort_flag)
++{
++    uint64_t sleep = 64;
++    uint64_t waited = 0;
++    while (true)
++    {
++        if (ldg_acquire_sys_u64(flag) >= value) return;
++        __nanosleep(sleep);
++        waited += sleep;
++        if (sleep < 2048) sleep <<= 1;
++        if (waited > MOE_SPLIT_WAIT_TIMEOUT_NS)
++        {
++            stg_release_sys_u32(abort_flag, 1);
++            return;
++        }
++    }
++}
++
++// Every thread calls this after its own __threadfence_system() (uniform control flow): publish the flag once
++// the whole block's slot traffic is complete
++__device__ __forceinline__ void moe_split_flag_publish(uint64_t* flag, uint64_t value)
++{
++    if (!flag) return;
++    __syncthreads();
++    if (threadIdx.x == 0) stg_release_sys_u64(flag, value);
++}
++
+ __global__ void moe_split_issue_kernel
+ (
+     int64_t* __restrict__ sel,           // (rows * topk,) router ids; physical slots out (map mode)
+@@ -1551,11 +1586,22 @@ __global__ void moe_split_issue_kernel
+     const int h_,
+     const int hi,
+     const int first_cpu,
+-    const int slot_idx
++    const int slot_idx,
++    uint64_t* consumed_flag,             // flag-kernel mode (see moe_split_issue_flags), else null
++    const uint64_t prev_seq,
++    uint64_t* ready_flag,
++    const uint64_t seq,
++    uint32_t* abort_flag
+ )
+ {
+     __shared__ int s_any;
+     const int t = threadIdx.x;
++    // The slot's previous tenant must be collected before its staging is overwritten
++    if (consumed_flag && prev_seq)
++    {
++        if (t == 0) moe_split_flag_wait(consumed_flag, prev_seq, abort_flag);
++        __syncthreads();
++    }
+     if (t == 0) s_any = 0;
+     __syncthreads();
+ 
+@@ -1579,6 +1625,7 @@ __global__ void moe_split_issue_kernel
+     if (!s_any)
+     {
+         __threadfence_system();
++        moe_split_flag_publish(ready_flag, seq);
+         return;
+     }
+ 
+@@ -1613,9 +1660,10 @@ __global__ void moe_split_issue_kernel
+         }
+     }
+     __threadfence_system();
++    moe_split_flag_publish(ready_flag, seq);
+ }
+ 
+-void moe_split_issue
++void moe_split_issue_flags
+ (
+     at::Tensor sel,
+     const c10::optional<at::Tensor>& map,
+@@ -1628,7 +1676,12 @@ void moe_split_issue
+     at::Tensor dev_count,
+     const int64_t slot_idx,
+     const int64_t hi,
+-    const int64_t first_cpu
++    const int64_t first_cpu,
++    uintptr_t consumed_flag,
++    int64_t prev_seq,
++    uintptr_t ready_flag,
++    int64_t seq,
++    uintptr_t abort_flag
+ )
+ {
+     const at::cuda::OptionalCUDAGuard device_guard(sel.device());
+@@ -1659,11 +1712,34 @@ void moe_split_issue
+         reinterpret_cast<half*>(h_x_ptr),
+         reinterpret_cast<half*>(h_w_ptr),
+         (int32_t*) dev_count.data_ptr(),
+-        n, rows, h_, (int) hi, (int) first_cpu, (int) slot_idx
++        n, rows, h_, (int) hi, (int) first_cpu, (int) slot_idx,
++        consumed_flag ? reinterpret_cast<uint64_t*>(consumed_flag) : nullptr, (uint64_t) prev_seq,
++        ready_flag ? reinterpret_cast<uint64_t*>(ready_flag) : nullptr, (uint64_t) seq,
++        reinterpret_cast<uint32_t*>(abort_flag)
+     );
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
++void moe_split_issue
++(
++    at::Tensor sel,
++    const c10::optional<at::Tensor>& map,
++    const c10::optional<at::Tensor>& hist,
++    const at::Tensor& y,
++    const at::Tensor& w,
++    int64_t h_sel_ptr,
++    int64_t h_x_ptr,
++    int64_t h_w_ptr,
++    at::Tensor dev_count,
++    const int64_t slot_idx,
++    const int64_t hi,
++    const int64_t first_cpu
++)
++{
++    moe_split_issue_flags(sel, map, hist, y, w, h_sel_ptr, h_x_ptr, h_w_ptr, dev_count, slot_idx, hi, first_cpu,
++                          0, 0, 0, 0, 0);
++}
++
+ // Fused collect for the split path: fold the worker's partial into the routed sum straight
+ // from the pinned slot (replacing the H2D memcpy, the width trim and the separate add), or
+ // do nothing at all -- no PCIe reads -- when the issue kernel recorded an empty job. Loads
+@@ -1719,6 +1795,100 @@ __global__ void moe_split_collect_add_kernel
+     final_out[i] += vo[row * ho + c];
+ }
+ 
++// Flag-kernel mode collect (see moe_split_flag_wait): one block waits for the worker's done flag, folds the
++// partial in (or skips the readback for an empty job) and publishes the slot as consumed
++__global__ void moe_split_collect_add_flags_kernel
++(
++    float* __restrict__ final_out,       // (rows, h_) device, contiguous
++    const float* __restrict__ h_out,     // slot out, mapped host (rows, ho)
++    const int32_t* __restrict__ dev_count,
++    const int rows,
++    const int h_,
++    const int ho,
++    const int slot_idx,
++    const uint64_t* done_flag,
++    const uint64_t seq,
++    uint64_t* consumed_flag,
++    uint32_t* abort_flag,
++    const bool vec4
++)
++{
++    if (threadIdx.x == 0) moe_split_flag_wait(done_flag, seq, abort_flag);
++    __syncthreads();
++    if (dev_count[slot_idx] != 0)
++    {
++        if (vec4)
++        {
++            const int h4 = h_ >> 2, ho4 = ho >> 2;
++            const int total4 = rows * h4;
++            float4* out4 = reinterpret_cast<float4*>(final_out);
++            for (int i = threadIdx.x; i < total4; i += blockDim.x)
++            {
++                const int row = i / h4;
++                const int c = i - row * h4;
++                const volatile float* vf = reinterpret_cast<const volatile float*>(h_out + ((size_t) row * ho4 + c) * 4);
++                float4 v;
++                v.x = vf[0]; v.y = vf[1]; v.z = vf[2]; v.w = vf[3];
++                float4 dst = out4[i];
++                dst.x += v.x; dst.y += v.y; dst.z += v.z; dst.w += v.w;
++                out4[i] = dst;
++            }
++        }
++        else
++        {
++            const int total = rows * h_;
++            const volatile float* vo = h_out;
++            for (int i = threadIdx.x; i < total; i += blockDim.x)
++            {
++                const int row = i / h_;
++                const int c = i - row * h_;
++                final_out[i] += vo[(size_t) row * ho + c];
++            }
++        }
++    }
++    __threadfence_system();
++    moe_split_flag_publish(consumed_flag, seq);
++}
++
++void moe_split_collect_add_flags
++(
++    at::Tensor final_out,
++    int64_t h_out_ptr,
++    const at::Tensor& dev_count,
++    const int64_t slot_idx,
++    const int64_t ho,
++    uintptr_t done_flag,
++    int64_t seq,
++    uintptr_t consumed_flag,
++    uintptr_t abort_flag
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(final_out.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    TORCH_CHECK_DTYPE(final_out, kFloat);
++    TORCH_CHECK_DTYPE(dev_count, kInt);
++    TORCH_CHECK(final_out.is_contiguous(), "moe_split_collect_add_flags: output must be contiguous");
++    int rows = (int) final_out.size(0);
++    int h_ = (int) final_out.size(1);
++    void* out_p = final_out.data_ptr();
++    const bool vec4 = ((h_ & 3) == 0) && ((ho & 3) == 0) &&
++                      (((reinterpret_cast<uintptr_t>(out_p) | static_cast<uintptr_t>(h_out_ptr)) & 15u) == 0);
++    int work = vec4 ? rows * (h_ >> 2) : rows * h_;
++    int threads = work < 1024 ? (work < 32 ? 32 : ((work + 31) / 32) * 32) : 1024;
++    // Launched even for an empty tensor: the flags still have to cycle
++    moe_split_collect_add_flags_kernel<<<1, threads, 0, stream>>>
++    (
++        (float*) out_p,
++        reinterpret_cast<const float*>(h_out_ptr),
++        (const int32_t*) dev_count.data_ptr(),
++        rows, h_, (int) ho, (int) slot_idx,
++        reinterpret_cast<const uint64_t*>(done_flag), (uint64_t) seq,
++        reinterpret_cast<uint64_t*>(consumed_flag), reinterpret_cast<uint32_t*>(abort_flag),
++        vec4
++    );
++    cuda_check(cudaPeekAtLastError());
++}
++
+ void moe_split_collect_add
+ (
+     at::Tensor final_out,
+diff --git a/exllamav3/exllamav3_ext/routing.cuh b/exllamav3/exllamav3_ext/routing.cuh
+index ceca5c94..815c6759 100644
+--- a/exllamav3/exllamav3_ext/routing.cuh
++++ b/exllamav3/exllamav3_ext/routing.cuh
+@@ -91,6 +91,42 @@ void moe_split_collect_add
+     const int64_t ho
+ );
+ 
++// Flag-kernel mode (C++ only, used by cpu/moe_handoff.cu): the handoff's flag wait / publish folded into
++// the issue and collect launches. 64-bit flags (ROCm)
++void moe_split_issue_flags
++(
++    at::Tensor sel,
++    const c10::optional<at::Tensor>& map,
++    const c10::optional<at::Tensor>& hist,
++    const at::Tensor& y,
++    const at::Tensor& w,
++    int64_t h_sel_ptr,
++    int64_t h_x_ptr,
++    int64_t h_w_ptr,
++    at::Tensor dev_count,
++    const int64_t slot_idx,
++    const int64_t hi,
++    const int64_t first_cpu,
++    uintptr_t consumed_flag,
++    int64_t prev_seq,
++    uintptr_t ready_flag,
++    int64_t seq,
++    uintptr_t abort_flag
++);
++
++void moe_split_collect_add_flags
++(
++    at::Tensor final_out,
++    int64_t h_out_ptr,
++    const at::Tensor& dev_count,
++    const int64_t slot_idx,
++    const int64_t ho,
++    uintptr_t done_flag,
++    int64_t seq,
++    uintptr_t consumed_flag,
++    uintptr_t abort_flag
++);
++
+ void routing_sel_norm
+ (
+     const at::Tensor& hidden,

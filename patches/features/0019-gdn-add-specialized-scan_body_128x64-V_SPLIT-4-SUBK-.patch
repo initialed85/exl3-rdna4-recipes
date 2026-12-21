@@ -1,0 +1,376 @@
+From 80b48d7d0dcbf7bce3c05f69674c3c98cfd16baa Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:38:38 +0530
+Subject: [PATCH 19/28] gdn: add specialized scan_body_128x64 (V_SPLIT=4,
+ SUBK=8) for GDP 128x64
+
+NemoChonk 32 GDP layers (Dk=128, Dv=64, Nv=24, P=3, fp16 state) previously
+hit generic scan_body with v_split=1 (only 24/64 CUs active at bs1, 50% idle
+threads, 32 state regs/thread causing fp16 to run 45% slower than fp32).
+scan_body_128x64 partitions V into 4x16 chunks (96 blocks at bs1) and K into
+8x16 slices (blockDim=(16,8)=128 threads, 0 idle lanes, 16 state regs/thread,
+intra-warp pair reduction, and exact fast skips on q==0 / g==0 / SCAN_REPLAY):
+- fp16 bs1 tok=1 (3 steps):  15.7 ->  6.4 us/layer (2.45x faster, -300 us x32)
+- fp16 bs1 tok=3 (9 steps):  28.4 -> 11.2 us/layer (2.54x faster, -551 us x32)
+- fp16 bs1 tok=6 (18 steps): 48.2 -> 18.4 us/layer (2.62x faster, -953 us x32)
+- fp16 now beats fp32 (6.4 vs 6.6 us); also wired into batched_scan_replay.
+---
+ exllamav3/exllamav3_ext/gdn.cu                | 238 +++++++++++++++++-
+ .../recurrent/test_gated_delta_rule.py        |   2 +
+ 2 files changed, 238 insertions(+), 2 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/gdn.cu b/exllamav3/exllamav3_ext/gdn.cu
+index 93cadebc..82b596d6 100644
+--- a/exllamav3/exllamav3_ext/gdn.cu
++++ b/exllamav3/exllamav3_ext/gdn.cu
+@@ -941,6 +941,160 @@ __device__ __forceinline__ void scan_body_128
+     }
+ }
+ 
++// Specialized 128x64 gated delta rule scan (e.g., NemoChonk GDP: k_head_dim=128, v_head_dim=64):
++// V_SPLIT=4 partitions the 64 V columns into 4 chunks of 16 across blockIdx.z (4x grid occupancy),
++// and SUBK_64=8 splits the 128 K rows across 8 slices so blockDim=(16, 8)=128 threads = 4 warps
++// with zero idle lanes, 16 state registers/thread (eliminating fp16 register pressure/spills),
++// intra-warp pair reduction on sh_dot1/sh_dot2, and fast skips when q==0 or g==0 (exact on
++// 2/3 of GDP P=3 Householder steps and 100% of SCAN_REPLAY steps).
++template <int V_SPLIT, typename TS>
++__device__ __forceinline__ void scan_body_128x64
++(
++    ScanOperands op,
++    const int num_k_heads,
++    const int num_v_heads,
++    const float scale
++)
++{
++    static_assert(V_SPLIT == 4, "scan_body_128x64 expects V_SPLIT == 4");
++    constexpr int HEAD_K = 128;
++    constexpr int HEAD_V = 64;
++    constexpr int V_CHUNK_DIM = HEAD_V / V_SPLIT;   // 16
++    constexpr int SUBK_64 = 8;
++    constexpr int BTS = HEAD_K / SUBK_64;           // 16
++    constexpr size_t HEAD_STATE_SIZE = HEAD_K * HEAD_V;
++
++    const int group = num_v_heads / num_k_heads;
++    const bfloat16* mixed_qkv = op.qkv;
++    const float* g = op.g;
++    const bfloat16* beta = op.beta;
++    bfloat16* core_attn_out = op.out;
++
++    const int t = threadIdx.x;          // 0..15 (V column within chunk)
++    const int bt = threadIdx.y;         // 0..7  (K slice)
++    const int tid = bt * V_CHUNK_DIM + t; // 0..127
++    const int warp = tid >> 5;          // 0..3
++    const int lane = tid & 31;          // 0..31
++    const int head = blockIdx.y;
++    const int k_head = head / group;
++    const int v_chunk = blockIdx.z;
++    const int v_start = v_chunk * V_CHUNK_DIM;
++
++    __shared__ float sh_red[2][4];
++    __shared__ float sh_k[HEAD_K];
++    __shared__ float sh_q[HEAD_K];
++    __shared__ float sh_dot1[4][V_CHUNK_DIM];
++    __shared__ float sh_dot2[4][V_CHUNK_DIM];
++
++    float st[BTS];
++    const size_t st_offset = (size_t) head * HEAD_STATE_SIZE + (size_t) (bt * BTS) * HEAD_V + v_start + t;
++    {
++        const TS* rs = (const TS*) op.read_state + st_offset;
++        #pragma unroll
++        for (int e = 0; e < BTS; ++e) st[e] = state_ld(rs + e * HEAD_V);
++    }
++
++    const size_t qkv_step = (size_t) op.tstride * (2 * HEAD_K * num_k_heads + HEAD_V * num_v_heads);
++    const size_t g_step = (size_t) op.tstride * num_v_heads;
++    const size_t beta_step = (size_t) op.tstride * num_v_heads;
++    const size_t out_step = (size_t) num_v_heads * HEAD_V;
++
++    for (int s = 0; s < op.steps; ++s)
++    {
++        const bfloat16* gl_q = mixed_qkv + k_head * HEAD_K;
++        const bfloat16* gl_k = mixed_qkv + (num_k_heads + k_head) * HEAD_K;
++        const bfloat16* gl_v = mixed_qkv + (2 * num_k_heads * HEAD_K) + head * HEAD_V + v_start;
++
++        float k = __bfloat162float(gl_k[tid]);
++        float sumk = k * k;
++        float q = 0.0f;
++        float sumq = 0.0f;
++        if (core_attn_out)
++        {
++            q = __bfloat162float(gl_q[tid]);
++            sumq = q * q;
++        }
++
++        #pragma unroll
++        for (int offset = 16; offset > 0; offset >>= 1)
++        {
++            sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
++            if (core_attn_out) sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
++        }
++        if (lane == 0)
++        {
++            sh_red[0][warp] = sumq;
++            sh_red[1][warp] = sumk;
++        }
++        __syncthreads();
++
++        const float tot_k = (sh_red[1][0] + sh_red[1][1]) + (sh_red[1][2] + sh_red[1][3]);
++        const float tot_q = core_attn_out ? ((sh_red[0][0] + sh_red[0][1]) + (sh_red[0][2] + sh_red[0][3])) : 0.0f;
++        const bool need_out = (core_attn_out != nullptr) && (tot_q != 0.0f);
++
++        sh_k[tid] = k * rsqrtf(tot_k + 1e-6f);
++        if (need_out) sh_q[tid] = q * rsqrtf(tot_q + 1e-6f);
++        __syncthreads();
++
++        // Dot product k^T @ S across each thread's 16 K rows, pair-reduced within wave32
++        const float* sh_k_rd = sh_k + bt * BTS;
++        float sum = 0.0f;
++        #pragma unroll
++        for (int e = 0; e < BTS; ++e) sum = fmaf(sh_k_rd[e], st[e], sum);
++        sum += __shfl_xor_sync(0xffffffff, sum, 16);
++        if ((bt & 1) == 0) sh_dot1[warp][t] = sum;
++        __syncthreads();
++
++        const float g_raw = g[head];
++        const float g_h = (g_raw == 0.0f) ? 1.0f : __expf(g_raw);
++        const float beta_h = __bfloat162float(beta[head]);
++        const float dot1 = (sh_dot1[0][t] + sh_dot1[1][t]) + (sh_dot1[2][t] + sh_dot1[3][t]);
++        const float v_beta = (__bfloat162float(gl_v[t]) - dot1 * g_h) * beta_h;
++
++        if (need_out)
++        {
++            const float* sh_q_rd = sh_q + bt * BTS;
++            float v_out = 0.0f;
++            #pragma unroll
++            for (int e = 0; e < BTS; ++e)
++            {
++                float state = fmaf(st[e], g_h, sh_k_rd[e] * v_beta);
++                st[e] = state;
++                v_out = fmaf(sh_q_rd[e], state, v_out);
++            }
++            v_out += __shfl_xor_sync(0xffffffff, v_out, 16);
++            if ((bt & 1) == 0) sh_dot2[warp][t] = v_out;
++            __syncthreads();
++
++            if (bt == 0)
++            {
++                float tot = (sh_dot2[0][t] + sh_dot2[1][t]) + (sh_dot2[2][t] + sh_dot2[3][t]);
++                core_attn_out[head * HEAD_V + v_start + t] = __float2bfloat16_rz(tot * scale);
++            }
++        }
++        else
++        {
++            #pragma unroll
++            for (int e = 0; e < BTS; ++e)
++                st[e] = fmaf(st[e], g_h, sh_k_rd[e] * v_beta);
++            if (core_attn_out && bt == 0)
++                core_attn_out[head * HEAD_V + v_start + t] = __float2bfloat16_rz(0.0f);
++        }
++
++        mixed_qkv += qkv_step;
++        g += g_step;
++        beta += beta_step;
++        if (core_attn_out) core_attn_out += out_step;
++    }
++
++    if (op.steps > 0)
++    {
++        TS* rs = (TS*) op.final_state + st_offset;
++        #pragma unroll
++        for (int e = 0; e < BTS; ++e) state_st(rs + e * HEAD_V, st[e]);
++    }
++}
++
+ // Kernel entry points. The pool is [num_rows, history_stride, (group * num_k_heads), dk, dv];
+ // a sequence's state occupies one row (history_stride 1 in the production pool)
+ 
+@@ -1015,6 +1169,40 @@ void cuda_recurrent_gated_delta_rule_kernel_128
+     scan_body_128<V_SPLIT, CHANNELWISE, TS>(op, num_k_heads, num_v_heads, scale);
+ }
+ 
++template <int MODE, int V_SPLIT, typename TS>
++__global__ __launch_bounds__((64 / V_SPLIT) * 8)
++void cuda_recurrent_gated_delta_rule_kernel_128x64
++(
++    const bfloat16* __restrict__ mixed_qkv,
++    const float* __restrict__ g,
++    const bfloat16* __restrict__ beta,
++    void* __restrict__ recurrent_state,
++    bfloat16* __restrict__ core_attn_out,
++    const int bsz,
++    const int seqlen,
++    const int num_k_heads,
++    const int num_v_heads,
++    const int k_head_dim,
++    const int v_head_dim,
++    const float scale,
++    const int* __restrict__ slots,
++    const int history_stride,
++    const float* __restrict__ D,
++    const int* __restrict__ slots_in
++)
++{
++    constexpr int HEAD_K = 128;
++    constexpr int HEAD_V = 64;
++    const size_t state_size = (size_t) num_v_heads * HEAD_K * HEAD_V;
++    ScanOperands op;
++    resolve_scan_operands<MODE, TS>(
++        op, mixed_qkv, g, beta, recurrent_state, core_attn_out, seqlen,
++        2 * HEAD_K * num_k_heads + HEAD_V * num_v_heads,
++        num_v_heads, num_v_heads, (size_t) num_v_heads * HEAD_V,
++        slots, slots_in, (size_t) history_stride * state_size, D, nullptr);
++    scan_body_128x64<V_SPLIT, TS>(op, num_k_heads, num_v_heads, scale);
++}
++
+ // Replay entry points: block.x = job, job table by value
+ 
+ template <int MAX_HEAD_DIM, int V_SPLIT, bool MAMBA2, typename TS>
+@@ -1051,6 +1239,22 @@ void scan_replay_kernel_128
+     scan_body_128<V_SPLIT, CHANNELWISE, TS>(op, num_k_heads, num_v_heads, scale);
+ }
+ 
++template <int V_SPLIT, typename TS>
++__global__ __launch_bounds__((64 / V_SPLIT) * 8)
++void scan_replay_kernel_128x64
++(
++    const ScanReplayJobBatch batch,
++    const int num_k_heads,
++    const int num_v_heads,
++    const float scale
++)
++{
++    ScanOperands op;
++    if (!resolve_scan_operands<SCAN_REPLAY, TS>(op, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0,
++                                                nullptr, nullptr, 0, nullptr, &batch)) return;
++    scan_body_128x64<V_SPLIT, TS>(op, num_k_heads, num_v_heads, scale);
++}
++
+ void cuda_recurrent_gated_delta_rule_gr
+ (
+     const at::Tensor& mixed_qkv,
+@@ -1147,7 +1351,9 @@ void cuda_recurrent_gated_delta_rule_gr
+         TORCH_CHECK(slots_in.value().device() == mixed_qkv.device(), "slots_in must be on the same device as mixed_qkv");
+     }
+ 
+-    int v_split = (bsz == 1 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
++    const bool use_128x64 = !channelwise && k_head_dim == 128 && v_head_dim == 64;
++    int v_split = use_128x64 ? 4 :
++                  ((bsz == 1 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1);
+     TORCH_CHECK(v_head_dim % v_split == 0, "v_head_dim must be divisible by v_split");
+ 
+     // Empty batch, sequence or v heads: no step to take, state untouched
+@@ -1156,6 +1362,7 @@ void cuda_recurrent_gated_delta_rule_gr
+     dim3 blocks(bsz, num_v_heads, v_split);  // group * num_k_heads
+     dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
+     dim3 threads_128(128 / v_split, SUBK);
++    dim3 threads_128x64(64 / v_split, 8);
+     int history_stride = recurrent_state.size(1);
+ 
+     float scale = 1.0f / sqrtf(k_head_dim);
+@@ -1203,6 +1410,11 @@ void cuda_recurrent_gated_delta_rule_gr
+         if (state_half) LAUNCH_RULE_T(__half, threads_128, K, __VA_ARGS__)                \
+         else            LAUNCH_RULE_T(float, threads_128, K, __VA_ARGS__)                 \
+     }
++    #define LAUNCH_RULE_128X64(K, ...)                                                    \
++    {                                                                                     \
++        if (state_half) LAUNCH_RULE_T(__half, threads_128x64, K, __VA_ARGS__)             \
++        else            LAUNCH_RULE_T(float, threads_128x64, K, __VA_ARGS__)              \
++    }
+ 
+     if (channelwise)
+     {
+@@ -1224,6 +1436,10 @@ void cuda_recurrent_gated_delta_rule_gr
+             if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, false)
+             else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, false)
+         }
++        else if (use_128x64)
++        {
++            LAUNCH_RULE_128X64(cuda_recurrent_gated_delta_rule_kernel_128x64, SCAN_INPLACE, 4)
++        }
+         else if (threads.x <= 128)
+         {
+             if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 128, SCAN_INPLACE, 4, false)
+@@ -1240,6 +1456,10 @@ void cuda_recurrent_gated_delta_rule_gr
+             if (v_split == 4) LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, false)
+             else              LAUNCH_RULE_128(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, false)
+         }
++        else if (use_128x64)
++        {
++            LAUNCH_RULE_128X64(cuda_recurrent_gated_delta_rule_kernel_128x64, SCAN_SPEC, 4)
++        }
+         else if (threads.x <= 128)
+         {
+             if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 128, SCAN_SPEC, 4, false)
+@@ -1249,6 +1469,7 @@ void cuda_recurrent_gated_delta_rule_gr
+                               LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel, 256, SCAN_SPEC, 1, false)
+         else TORCH_CHECK(false, "Max head dim exceeded");
+     }
++    #undef LAUNCH_RULE_128X64
+     #undef LAUNCH_RULE_128
+     #undef LAUNCH_RULE
+     #undef LAUNCH_RULE_T
+@@ -3034,9 +3255,12 @@ void batched_scan_replay
+     float scale = 1.0f / sqrtf(k_head_dim);
+     // One job per block.x; the batch rows of a single sequence replay serially per layer, so the
+     // v-split that keeps bsz = 1 passes occupied applies here as well
+-    int v_split = (!mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
++    const bool use_128x64 = !mamba2 && !channelwise && k_head_dim == 128 && v_head_dim == 64;
++    int v_split = use_128x64 ? 4 :
++                  ((!mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1);
+     dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
+     dim3 threads_128(128 / v_split, SUBK);
++    dim3 threads_128x64(64 / v_split, 8);
+ 
+     for (size_t base = 0; base < jobs.size(); base += REPLAY_MAX_JOBS)
+     {
+@@ -3063,6 +3287,11 @@ void batched_scan_replay
+             if (state_half) scan_replay_kernel_128<__VA_ARGS__, __half><<<blocks, threads_128, 0, stream>>>(batch, num_k_heads, num_v_heads, scale); \
+             else            scan_replay_kernel_128<__VA_ARGS__, float><<<blocks, threads_128, 0, stream>>>(batch, num_k_heads, num_v_heads, scale);  \
+         }
++        #define LAUNCH_REPLAY_128X64(...)                                                                                   \
++        {                                                                                                                   \
++            if (state_half) scan_replay_kernel_128x64<__VA_ARGS__, __half><<<blocks, threads_128x64, 0, stream>>>(batch, num_k_heads, num_v_heads, scale); \
++            else            scan_replay_kernel_128x64<__VA_ARGS__, float><<<blocks, threads_128x64, 0, stream>>>(batch, num_k_heads, num_v_heads, scale);  \
++        }
+         if (channelwise)
+         {
+             if (v_split == 4) LAUNCH_REPLAY_128(4, true)
+@@ -3079,6 +3308,10 @@ void batched_scan_replay
+             if (v_split == 4) LAUNCH_REPLAY_128(4, false)
+             else              LAUNCH_REPLAY_128(1, false)
+         }
++        else if (use_128x64)
++        {
++            LAUNCH_REPLAY_128X64(4)
++        }
+         else if (threads.x <= 128)
+         {
+             if (v_split == 4) LAUNCH_REPLAY(128, 4, false)
+@@ -3088,6 +3321,7 @@ void batched_scan_replay
+         else TORCH_CHECK(false, "Max head dim exceeded");
+         #undef LAUNCH_REPLAY
+         #undef LAUNCH_REPLAY_128
++        #undef LAUNCH_REPLAY_128X64
+         cuda_check(cudaPeekAtLastError());
+     }
+ }
+diff --git a/tests/kernels/recurrent/test_gated_delta_rule.py b/tests/kernels/recurrent/test_gated_delta_rule.py
+index 51722264..429d1237 100644
+--- a/tests/kernels/recurrent/test_gated_delta_rule.py
++++ b/tests/kernels/recurrent/test_gated_delta_rule.py
+@@ -361,6 +361,7 @@ def test_chunk_gated_delta_rule_matches_torch(
+     "bsz,seqlen,num_k_heads,num_v_heads,k_head_dim,v_head_dim",
+     [
+         (2, 9, 2, 4, 64, 64),        # generic kernel
++        (2, 9, 4, 8, 128, 64),       # 128x64 kernel
+         (2, 9, 4, 8, 128, 128),      # 128 kernel
+         (1, 9, 2, 4, 256, 256),      # generic, wide
+     ],
+@@ -394,6 +395,7 @@ EMPTY_RULE_CASES = [
+     (2, 0, 2, 4, 32, 32, False, False, False, None),
+     (2, 0, 2, 4, 32, 32, True, True, False, None),
+     (1, 0, 2, 4, 128, 128, False, True, False, None),          # the 128x128 kernel (v_split 4 at bsz 1)
++    (1, 0, 2, 4, 128, 64, False, True, False, None),           # the 128x64 kernel (v_split 4)
+     (1, 0, 1, 2, 128, 128, True, True, True, None),            # channelwise (KDA) decay
+     (2, 1, 2, 0, 32, 32, False, False, False, None),
+     (2, 1, 2, 4, 32, 0, False, False, False, None),

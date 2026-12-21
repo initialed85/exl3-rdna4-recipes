@@ -1,0 +1,333 @@
+From db2b7738028805883f724f7c534fba5820fe45de Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:46:43 +0530
+Subject: [PATCH 20/28] rocm: vectorize fp32 routing dot products and enable
+ BC_Attention for NoPE QK-RMSNorm
+
+---
+ .../exllamav3_ext/libtorch/attention.cpp      |  19 +-
+ exllamav3/exllamav3_ext/routing.cu            | 205 ++++++++++++++----
+ exllamav3/modules/attention_fn/bc_attn.py     |  10 +-
+ 3 files changed, 189 insertions(+), 45 deletions(-)
+
+diff --git a/exllamav3/exllamav3_ext/libtorch/attention.cpp b/exllamav3/exllamav3_ext/libtorch/attention.cpp
+index 4a057e18..e72fb603 100644
+--- a/exllamav3/exllamav3_ext/libtorch/attention.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/attention.cpp
+@@ -1065,9 +1065,9 @@ void BC_Attention::run_gr
+ 
+     // Fused head norm + RoPE, in place on the statics. All position sources and inv_freq are
+     // patched per call; the kernel branches on the pointers at runtime, so one graph covers the
+-    // scalar/positions/position_ids modes. NoPE modules (no inv_freq, and by eligibility no
+-    // fused head norms either) skip the stage entirely; whether the stage exists must be
+-    // constant between capture and replay, so it keys on the member alone
++    // scalar/positions/position_ids modes. NoPE modules (no inv_freq) skip RoPE and apply
++    // standalone per-head RMSNorm when q_norm/k_norm are present (e.g. DFlash2 NoPE layers);
++    // whether the stage exists is constant between capture and replay, keyed on members alone.
+     TORCH_CHECK(inv_freq || !inv_freq_override, "BC_Attention: inv_freq override on a NoPE module");
+     if (inv_freq)
+     {
+@@ -1077,6 +1077,19 @@ void BC_Attention::run_gr
+                 attn_factor, q_norm, k_norm, norm_eps, norm_constant_bias, l4_scaling_beta,
+                 l4_scaling_original, rotate_dims, 0, graph);
+     }
++    else if (q_norm || k_norm)
++    {
++        if (q_norm)
++        {
++            at::Tensor q2h = s.q4.view({R * num_q_heads, head_dim});
++            rms_norm_gr(q2h, q_norm, q2h, norm_eps, norm_constant_bias, 1.0f, graph);
++        }
++        if (k_norm)
++        {
++            at::Tensor k2h = s.k4.view({R * num_kv_heads, head_dim});
++            rms_norm_gr(k2h, k_norm, k2h, norm_eps, norm_constant_bias, 1.0f, graph);
++        }
++    }
+ 
+     // Head clips, in place on the statics, and the relative bias table: the clipped relative states through
+     // the bank. The positions (log position scales) are patched per call
+diff --git a/exllamav3/exllamav3_ext/routing.cu b/exllamav3/exllamav3_ext/routing.cu
+index 3812c104..38a8dd97 100644
+--- a/exllamav3/exllamav3_ext/routing.cu
++++ b/exllamav3/exllamav3_ext/routing.cu
+@@ -938,6 +938,21 @@ __global__ void routing_ds3_group_topk_kernel
+ }
+ 
+ 
++#if defined(USE_ROCM)
++// Vectorized 8-half (16-byte) fp32 dot product step on RDNA: 4x v_dot2_f32_f16 replaces
++// 8x v_cvt_f32_f16 + 8x v_fma_f32 and quadruples load width (512B/wave coalesced).
++__device__ __forceinline__ float routing_dot8_f32(uint4 xv, uint4 wv, float acc)
++{
++    const half2* xh = reinterpret_cast<const half2*>(&xv);
++    const half2* wh = reinterpret_cast<const half2*>(&wv);
++    acc = exl3_fdot2(xh[0], wh[0], acc);
++    acc = exl3_fdot2(xh[1], wh[1], acc);
++    acc = exl3_fdot2(xh[2], wh[2], acc);
++    acc = exl3_fdot2(xh[3], wh[3], acc);
++    return acc;
++}
++#endif
++
+ // fp32-output variant of the single-row router GEMV (same fixed-order FMA accumulation)
+ __global__ __launch_bounds__(RGEMV_WARPS * 32)
+ void routing_gemv_f32_kernel
+@@ -954,16 +969,39 @@ void routing_gemv_f32_kernel
+     int row = blockIdx.x * RGEMV_WARPS + warp;
+     if (row >= E) return;
+ 
+-    const half2* x2 = (const half2*) x;
+-    const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
+-
+     float sum = 0.0f;
+-    for (int j = lane; j < k / 2; j += 32)
++#if defined(USE_ROCM)
++    if (((k & 7) == 0) && ((((uintptr_t) x | (uintptr_t) gate_t) & 15u) == 0))
+     {
+-        float2 xf = __half22float2(x2[j]);
+-        float2 wf = __half22float2(w2[j]);
+-        sum = fmaf(xf.x, wf.x, sum);
+-        sum = fmaf(xf.y, wf.y, sum);
++        const uint4* x8 = (const uint4*) x;
++        const uint4* w8 = (const uint4*) (gate_t + (size_t) row * k);
++        const int k8 = k >> 3;
++        int j = lane;
++        for (; j + 32 < k8; j += 64)
++        {
++            uint4 wv0 = w8[j];
++            uint4 wv1 = w8[j + 32];
++            uint4 xv0 = x8[j];
++            uint4 xv1 = x8[j + 32];
++            sum = routing_dot8_f32(xv0, wv0, sum);
++            sum = routing_dot8_f32(xv1, wv1, sum);
++        }
++        for (; j < k8; j += 32)
++            sum = routing_dot8_f32(x8[j], w8[j], sum);
++    }
++    else
++#endif
++    {
++        const half2* x2 = (const half2*) x;
++        const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
++
++        for (int j = lane; j < k / 2; j += 32)
++        {
++            float2 xf = __half22float2(x2[j]);
++            float2 wf = __half22float2(w2[j]);
++            sum = fmaf(xf.x, wf.x, sum);
++            sum = fmaf(xf.y, wf.y, sum);
++        }
+     }
+ 
+     for (int offset = 16; offset > 0; offset >>= 1)
+@@ -1007,21 +1045,51 @@ void routing_ds3_fused_kernel
+ 
+     if (row < E)
+     {
+-        const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
+-        const half2* x2 = (const half2*) x;
+-        const int k2 = k / 2;
+         float sum[RT];
+         #pragma unroll
+         for (int i = 0; i < RT; ++i) sum[i] = 0.0f;
+-        for (int j = lane; j < k2; j += 32)
++        if (((k & 7) == 0) && ((((uintptr_t) x | (uintptr_t) gate_t) & 15u) == 0))
+         {
+-            float2 wf = __half22float2(w2[j]);
+-            #pragma unroll
+-            for (int i = 0; i < RT; ++i)
++            const uint4* w8 = (const uint4*) (gate_t + (size_t) row * k);
++            const uint4* x8 = (const uint4*) x;
++            const int k8 = k >> 3;
++            int j = lane;
++            for (; j + 32 < k8; j += 64)
+             {
+-                float2 xf = __half22float2(x2[i * k2 + j]);
+-                sum[i] = fmaf(xf.x, wf.x, sum[i]);
+-                sum[i] = fmaf(xf.y, wf.y, sum[i]);
++                uint4 wv0 = w8[j];
++                uint4 wv1 = w8[j + 32];
++                #pragma unroll
++                for (int i = 0; i < RT; ++i)
++                {
++                    uint4 xv0 = x8[i * k8 + j];
++                    uint4 xv1 = x8[i * k8 + j + 32];
++                    sum[i] = routing_dot8_f32(xv0, wv0, sum[i]);
++                    sum[i] = routing_dot8_f32(xv1, wv1, sum[i]);
++                }
++            }
++            for (; j < k8; j += 32)
++            {
++                uint4 wv0 = w8[j];
++                #pragma unroll
++                for (int i = 0; i < RT; ++i)
++                    sum[i] = routing_dot8_f32(x8[i * k8 + j], wv0, sum[i]);
++            }
++        }
++        else
++        {
++            const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
++            const half2* x2 = (const half2*) x;
++            const int k2 = k / 2;
++            for (int j = lane; j < k2; j += 32)
++            {
++                float2 wf = __half22float2(w2[j]);
++                #pragma unroll
++                for (int i = 0; i < RT; ++i)
++                {
++                    float2 xf = __half22float2(x2[i * k2 + j]);
++                    sum[i] = fmaf(xf.x, wf.x, sum[i]);
++                    sum[i] = fmaf(xf.y, wf.y, sum[i]);
++                }
+             }
+         }
+         #pragma unroll
+@@ -1124,22 +1192,51 @@ void routing_gemm_f32_kernel
+         for (int j = 0; j < RGEMM32_ET; ++j)
+             acc[i][j] = 0.0f;
+ 
+-    for (int c = lane; c < k / 2; c += 32)
++#if defined(USE_ROCM)
++    if (((k & 7) == 0) && ((((uintptr_t) x | (uintptr_t) gate_t) & 15u) == 0))
+     {
+-        float2 xf[RGEMM32_RT];
+-        float2 wf[RGEMM32_ET];
+-        #pragma unroll
+-        for (int i = 0; i < RGEMM32_RT; ++i) xf[i] = __half22float2(xp[i][c]);
++        const int k8 = k >> 3;
++        const uint4* xp8[RGEMM32_RT];
++        const uint4* wp8[RGEMM32_ET];
+         #pragma unroll
+-        for (int j = 0; j < RGEMM32_ET; ++j) wf[j] = __half22float2(wp[j][c]);
++        for (int i = 0; i < RGEMM32_RT; ++i) xp8[i] = (const uint4*) xp[i];
+         #pragma unroll
+-        for (int i = 0; i < RGEMM32_RT; ++i)
++        for (int j = 0; j < RGEMM32_ET; ++j) wp8[j] = (const uint4*) wp[j];
++        for (int c = lane; c < k8; c += 32)
++        {
++            uint4 xv[RGEMM32_RT];
++            uint4 wv[RGEMM32_ET];
++            #pragma unroll
++            for (int i = 0; i < RGEMM32_RT; ++i) xv[i] = xp8[i][c];
++            #pragma unroll
++            for (int j = 0; j < RGEMM32_ET; ++j) wv[j] = wp8[j][c];
++            #pragma unroll
++            for (int i = 0; i < RGEMM32_RT; ++i)
++                #pragma unroll
++                for (int j = 0; j < RGEMM32_ET; ++j)
++                    acc[i][j] = routing_dot8_f32(xv[i], wv[j], acc[i][j]);
++        }
++    }
++    else
++#endif
++    {
++        for (int c = lane; c < k / 2; c += 32)
+         {
++            float2 xf[RGEMM32_RT];
++            float2 wf[RGEMM32_ET];
++            #pragma unroll
++            for (int i = 0; i < RGEMM32_RT; ++i) xf[i] = __half22float2(xp[i][c]);
+             #pragma unroll
+-            for (int j = 0; j < RGEMM32_ET; ++j)
++            for (int j = 0; j < RGEMM32_ET; ++j) wf[j] = __half22float2(wp[j][c]);
++            #pragma unroll
++            for (int i = 0; i < RGEMM32_RT; ++i)
+             {
+-                acc[i][j] = fmaf(xf[i].x, wf[j].x, acc[i][j]);
+-                acc[i][j] = fmaf(xf[i].y, wf[j].y, acc[i][j]);
++                #pragma unroll
++                for (int j = 0; j < RGEMM32_ET; ++j)
++                {
++                    acc[i][j] = fmaf(xf[i].x, wf[j].x, acc[i][j]);
++                    acc[i][j] = fmaf(xf[i].y, wf[j].y, acc[i][j]);
++                }
+             }
+         }
+     }
+@@ -1183,23 +1280,53 @@ void routing_gemv_rows_f32_kernel
+     int row = blockIdx.x * RGEMV_WARPS + warp;
+     if (row >= E) return;
+ 
+-    const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
+-    const half2* x2 = (const half2*) x;
+-    const int k2 = k / 2;
+-
+     float sum[RT];
+     #pragma unroll
+     for (int i = 0; i < RT; ++i) sum[i] = 0.0f;
+ 
+-    for (int j = lane; j < k2; j += 32)
++    if (((k & 7) == 0) && ((((uintptr_t) x | (uintptr_t) gate_t) & 15u) == 0))
+     {
+-        float2 wf = __half22float2(w2[j]);
+-        #pragma unroll
+-        for (int i = 0; i < RT; ++i)
++        const uint4* w8 = (const uint4*) (gate_t + (size_t) row * k);
++        const uint4* x8 = (const uint4*) x;
++        const int k8 = k >> 3;
++        int j = lane;
++        for (; j + 32 < k8; j += 64)
++        {
++            uint4 wv0 = w8[j];
++            uint4 wv1 = w8[j + 32];
++            #pragma unroll
++            for (int i = 0; i < RT; ++i)
++            {
++                uint4 xv0 = x8[i * k8 + j];
++                uint4 xv1 = x8[i * k8 + j + 32];
++                sum[i] = routing_dot8_f32(xv0, wv0, sum[i]);
++                sum[i] = routing_dot8_f32(xv1, wv1, sum[i]);
++            }
++        }
++        for (; j < k8; j += 32)
++        {
++            uint4 wv0 = w8[j];
++            #pragma unroll
++            for (int i = 0; i < RT; ++i)
++                sum[i] = routing_dot8_f32(x8[i * k8 + j], wv0, sum[i]);
++        }
++    }
++    else
++    {
++        const half2* w2 = (const half2*) (gate_t + (size_t) row * k);
++        const half2* x2 = (const half2*) x;
++        const int k2 = k / 2;
++
++        for (int j = lane; j < k2; j += 32)
+         {
+-            float2 xf = __half22float2(x2[i * k2 + j]);
+-            sum[i] = fmaf(xf.x, wf.x, sum[i]);
+-            sum[i] = fmaf(xf.y, wf.y, sum[i]);
++            float2 wf = __half22float2(w2[j]);
++            #pragma unroll
++            for (int i = 0; i < RT; ++i)
++            {
++                float2 xf = __half22float2(x2[i * k2 + j]);
++                sum[i] = fmaf(xf.x, wf.x, sum[i]);
++                sum[i] = fmaf(xf.y, wf.y, sum[i]);
++            }
+         }
+     }
+ 
+diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
+index f04964e5..3c062b07 100644
+--- a/exllamav3/modules/attention_fn/bc_attn.py
++++ b/exllamav3/modules/attention_fn/bc_attn.py
+@@ -1150,9 +1150,13 @@ def _module_eligible(m, split_inputs: bool = False):
+         bc_attn_enable and
+         _qsa_module_eligible(m) and
+         _inkling_stages_eligible(m, split_inputs) and
+-        # NoPE is supported (the rope stage is skipped), but the head norms run inside the rope
+-        # kernel, so a norm-only module without rope has nowhere to apply them
+-        (m.rope is not None or m.q_norm is None or clip) and
++        # NoPE is supported (the rope stage is skipped); NoPE modules with per-head Q/K RMSNorm
++        # (e.g. DFlash2 NoPE layers) run standalone rms_norm_gr in place when unit constant_scale.
++        (m.rope is not None or m.q_norm is None or clip or (
++            m.q_norm_tensor is not None and
++            getattr(m.q_norm, "constant_scale", 1.0) == 1.0 and
++            getattr(m.k_norm, "constant_scale", 1.0) == 1.0
++        )) and
+         # Gates: interleaved, full and headwise are all graphed; the headwise (always-fp16)
+         # projection runs as a captured cublas gemm over the statically staged input, so it
+         # needs a weight that passes the fp16-gate checks

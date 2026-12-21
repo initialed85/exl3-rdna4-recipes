@@ -1,0 +1,681 @@
+From 5878ba814630dde80581b249a8a9c59f5ea41cc4 Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:03:32 +0530
+Subject: [PATCH 26/28] Phase 5.1: fix CUDA memops abort deadlock in watchdog
+ and close P2 polish items
+
+- MoeCpuHost watchdog/poison/shutdown (moe_cpu_host.py): detect latched v_abort[0] in addition to worker death, monotonically advance flags past all in-flight ring seq/wseq values (seq + MOE_JOB_RING + 16, wseq + MOE_STAGE_RING + 16), keep re-publishing while poisoned until shutdown() so queued non-monotonic memop writes cannot re-block later memop waits, and stop/join watchdog before unregistering shm
+- finish_prefill (moe_cpu_host.py): poison host if wconsumed_ev[ws].record() fails so stage ring cannot be reused without a completion dependency
+- Expert stats loader (block_sparse_mlp_cpu.py): filter non-layer metadata keys from legacy flat JSON dicts (preventing save_expert_stats from folding model_dir into layers) and validate finite non-negative numeric per-layer counts in planner and load_cpu_split
+- Generator.iterate() (generator.py): broaden _clear_moe_cpu_hot() try/finally across the entire iterate() body so early checkpoint/pipeline failures and late visualizer/write_behind failures also clear hot-poll
+- Regression tests: add watchdog latched-abort + memop-chain unblock test, wconsumed_ev failure poison test, flat metadata + malformed counts tests, and early/late iterate() hot-poll cleanup tests
+---
+ exllamav3/generator/generator.py          | 171 +++++++++++-----------
+ exllamav3/model/moe_cpu_host.py           |  61 ++++++--
+ exllamav3/modules/block_sparse_mlp_cpu.py |  52 +++++--
+ tests/generator/test_verify_sync.py       |  50 +++++++
+ tests/moe_cpu/test_moe_split_safety.py    | 116 +++++++++++++++
+ tests/moe_cpu/test_split_balance.py       |  84 +++++++++++
+ 6 files changed, 427 insertions(+), 107 deletions(-)
+
+diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
+index 04ee341d..92e9ae77 100644
+--- a/exllamav3/generator/generator.py
++++ b/exllamav3/generator/generator.py
+@@ -823,77 +823,76 @@ class Generator:
+             }
+         """
+ 
+-        sync_host_torch_threads()
+-        assert self.cache.initialized, \
+-            "Cache tensors were never allocated. Construct the Cache BEFORE calling model.load()"
+-        owner_serial = getattr(self.cache, "owner_serial", None)
+-        if owner_serial is not None and owner_serial != getattr(self, "cache_owner_serial", owner_serial):
+-            # Superseded: drop every job without touching the cache (the new owner may already have
+-            # reused these pages and state slots) and refuse to run
+-            self.pending_jobs.clear()
+-            self.active_jobs.clear()
+-            self._clear_moe_cpu_hot()
+-            raise RuntimeError(
+-                "This Generator no longer owns its Cache: a newer Generator was created over the same "
+-                "Cache. Close or discard the old Generator before creating a new one."
+-            )
+-        assert self.draft_cache is None or self.draft_cache.initialized, \
+-            "Draft cache tensors were never allocated. Construct the draft Cache BEFORE calling draft_model.load()"
+-
+-        results = []
+-        self.iterate_start_jobs(results)
+-
+-        # Perform one round of prefill. While some active job is already generating, prompt ingestion shares
+-        # the GPU with it: at most one job with prompt left to ingest runs a pass per iteration, with the
+-        # shared chunk size, and only once the cooldown since the previous pass has elapsed, so every call
+-        # still produces one generation step for the generating jobs. The other jobs' passes are deferred;
+-        # jobs with nothing left to ingest keep their call, which only does bookkeeping. With no job
+-        # generating, or with a full shared chunk and no cooldown, every job runs a full chunk on every
+-        # iteration
+-        prefilling = [job for job in self.active_jobs if not job.is_prefill_done()]
+-        chunk_size = None
+-        deferred = []
+-        if prefilling and len(prefilling) < len(self.active_jobs) and \
+-                (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0):
+-            if self.shared_chunk_size < self.max_chunk_size:
+-                chunk_size = self.shared_chunk_size
+-            if self.prefill_cooldown_left > 0:
+-                self.prefill_cooldown_left -= 1
+-                deferred = prefilling
++        iter_ok = False
++        try:
++            sync_host_torch_threads()
++            assert self.cache.initialized, \
++                "Cache tensors were never allocated. Construct the Cache BEFORE calling model.load()"
++            owner_serial = getattr(self.cache, "owner_serial", None)
++            if owner_serial is not None and owner_serial != getattr(self, "cache_owner_serial", owner_serial):
++                # Superseded: drop every job without touching the cache (the new owner may already have
++                # reused these pages and state slots) and refuse to run
++                self.pending_jobs.clear()
++                self.active_jobs.clear()
++                raise RuntimeError(
++                    "This Generator no longer owns its Cache: a newer Generator was created over the same "
++                    "Cache. Close or discard the old Generator before creating a new one."
++                )
++            assert self.draft_cache is None or self.draft_cache.initialized, \
++                "Draft cache tensors were never allocated. Construct the draft Cache BEFORE calling draft_model.load()"
++
++            results = []
++            self.iterate_start_jobs(results)
++
++            # Perform one round of prefill. While some active job is already generating, prompt ingestion shares
++            # the GPU with it: at most one job with prompt left to ingest runs a pass per iteration, with the
++            # shared chunk size, and only once the cooldown since the previous pass has elapsed, so every call
++            # still produces one generation step for the generating jobs. The other jobs' passes are deferred;
++            # jobs with nothing left to ingest keep their call, which only does bookkeeping. With no job
++            # generating, or with a full shared chunk and no cooldown, every job runs a full chunk on every
++            # iteration
++            prefilling = [job for job in self.active_jobs if not job.is_prefill_done()]
++            chunk_size = None
++            deferred = []
++            if prefilling and len(prefilling) < len(self.active_jobs) and \
++                    (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0):
++                if self.shared_chunk_size < self.max_chunk_size:
++                    chunk_size = self.shared_chunk_size
++                if self.prefill_cooldown_left > 0:
++                    self.prefill_cooldown_left -= 1
++                    deferred = prefilling
++                else:
++                    self.prefill_cooldown_left = self.prefill_cooldown
++                    selected = prefilling[self.prefill_rotation % len(prefilling)]
++                    self.prefill_rotation += 1
++                    deferred = [job for job in prefilling if job is not selected]
+             else:
+-                self.prefill_cooldown_left = self.prefill_cooldown
+-                selected = prefilling[self.prefill_rotation % len(prefilling)]
+-                self.prefill_rotation += 1
+-                deferred = [job for job in prefilling if job is not selected]
+-        else:
+-            self.prefill_cooldown_left = 0
+-        for job in list(self.active_jobs):
+-            if any(job is d for d in deferred):
+-                continue
+-            try:
+-                job.prefill(results, chunk_size)
+-            except Exception as e:
+-                self.reap_failed_job(job, e, results)
+-
+-        # Recurrent checkpoints
+-        if self.recurrent_cache is not None:
+-            self.recurrent_checkpoint()
+-
+-        # Generation runs in the foreground, on devices and draft state the prefill pipeline has finished with
+-        if self.pipeline is not None:
+-            if self.pipeline.busy and any(job.is_prefill_done() for job in self.active_jobs):
+-                self.pipeline.flush()
+-            self.reap_pipeline_failures(results)
++                self.prefill_cooldown_left = 0
++            for job in list(self.active_jobs):
++                if any(job is d for d in deferred):
++                    continue
++                try:
++                    job.prefill(results, chunk_size)
++                except Exception as e:
++                    self.reap_failed_job(job, e, results)
+ 
+-        # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
+-        self._mtp_stepped = False
+-        draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
+-        round_start = None
+-        if self.sparse_head is not None and draft_window > 0:
+-            self._sparse_flag = self.sparse_head.round_flag()
+-            round_start = time.perf_counter()
+-        gen_ok = False
+-        try:
++            # Recurrent checkpoints
++            if self.recurrent_cache is not None:
++                self.recurrent_checkpoint()
++
++            # Generation runs in the foreground, on devices and draft state the prefill pipeline has finished with
++            if self.pipeline is not None:
++                if self.pipeline.busy and any(job.is_prefill_done() for job in self.active_jobs):
++                    self.pipeline.flush()
++                self.reap_pipeline_failures(results)
++
++            # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
++            self._mtp_stepped = False
++            draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
++            round_start = None
++            if self.sparse_head is not None and draft_window > 0:
++                self._sparse_flag = self.sparse_head.round_flag()
++                round_start = time.perf_counter()
+             if self.draft_model and draft_window > 0:
+                 if self.mtp_draft:
+                     # The main model's CPU MoE worker stays hot through the draft, the head's until it ends
+@@ -939,25 +938,25 @@ class Generator:
+                 )
+ 
+             self.iterate_gen(results, draft_tokens)
+-            gen_ok = True
++            if round_start is not None and draft_tokens is not None:
++                # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
++                drafted = draft_tokens.shape[-1]
++                self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if self.mtp_draft else 1)
++
++            # Visualization
++            if self.visualizer:
++                self.update_visualizer()
++
++            # Disk tier: queue the complete pages of the active sequences (see disk_cache_write_interval)
++            if self.disk_page_cache is not None and self.active_jobs and self.disk_cache_write_interval > 0:
++                self.write_behind()
++
++            iter_ok = True
++            # Finished iteration
++            return results
+         finally:
+-            if not gen_ok or not self.active_jobs:
++            if not iter_ok or not self.active_jobs:
+                 self._clear_moe_cpu_hot()
+-        if round_start is not None and draft_tokens is not None:
+-            # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
+-            drafted = draft_tokens.shape[-1]
+-            self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if self.mtp_draft else 1)
+-
+-        # Visualization
+-        if self.visualizer:
+-            self.update_visualizer()
+-
+-        # Disk tier: queue the complete pages of the active sequences (see disk_cache_write_interval)
+-        if self.disk_page_cache is not None and self.active_jobs and self.disk_cache_write_interval > 0:
+-            self.write_behind()
+-
+-        # Finished iteration
+-        return results
+ 
+ 
+     def close(self):
+diff --git a/exllamav3/model/moe_cpu_host.py b/exllamav3/model/moe_cpu_host.py
+index adb8506a..8c1bb049 100644
+--- a/exllamav3/model/moe_cpu_host.py
++++ b/exllamav3/model/moe_cpu_host.py
+@@ -1172,6 +1172,8 @@ class MoeCpuHost:
+         # stream of its own and two expert-sized staging buffers (packed and native order)
+         self._promo = {}
+         self.batch_recon = TUNING.stream_batch_recon
++        self._wd_stop = None
++        self._wd_thread = None
+ 
+     def _spawn(self):
+         if self.proc is not None:
+@@ -1577,7 +1579,13 @@ class MoeCpuHost:
+             self._poison_reason = reason
+         if self.shm is not None and getattr(self, "base_ptr", 0):
+             try:
+-                ext.exl3_moe_host_poison_unblock(self.base_ptr, self.seq + 1, self.wseq + 1)
++                # Publish strictly ahead of every possible in-flight seq/wseq in the rings
++                # while staying well within signed 32-bit cyclic GEQ range on CUDA.
++                ext.exl3_moe_host_poison_unblock(
++                    self.base_ptr,
++                    self.seq + MOE_JOB_RING + 16,
++                    self.wseq + MOE_STAGE_RING + 16,
++                )
+             except Exception:
+                 try:
+                     if self.v_abort is not None:
+@@ -1602,22 +1610,38 @@ class MoeCpuHost:
+     def _start_watchdog(self):
+         """
+         GPU-side waits go through stream memops (no timeout, unlike the fallback kernel's 30s
+-        abort), so a dead worker would otherwise hang the stream forever. Detect it host-side,
+-        publish abort=1 FIRST, and then unblock every pending GEQ wait by writing satisfying values
+-        into the flags so GPU kernels immediately observe abort==1 and skip touching slot payloads.
++        abort), so a dead worker or a latched GPU abort (e.g. from a discard timeout that skips
++        publishing consumed) would otherwise hang queued memop waits forever. Detect both
++        host-side, publish abort=1 FIRST, and monotonically advance every flag above all in-flight
++        seq/wseq values (continuing to re-publish while poisoned until shutdown() so any queued
++        non-monotonic memop write cannot lower a flag and re-block a later memop wait).
+         """
+-        import threading, time
++        import threading
++
++        prev_stop = getattr(self, "_wd_stop", None)
++        if prev_stop is not None:
++            prev_stop.set()
++        stop_ev = threading.Event()
++        self._wd_stop = stop_ev
+ 
+         def wd():
+-            while True:
+-                if not self.started or self.proc is None:
++            while not stop_ev.is_set():
++                if not self.started:
+                     return
+-                if not self.proc.is_alive():
++                proc = self.proc
++                v_abort = self.v_abort
++                if proc is not None and not proc.is_alive():
+                     self.poison("worker process died (watchdog)")
+-                    return
+-                time.sleep(0.5)
++                elif v_abort is not None and int(v_abort[0]) != 0:
++                    self.poison("worker timed out or GPU wait aborted (watchdog)")
++                elif getattr(self, "_poisoned", False):
++                    self.poison(getattr(self, "_poison_reason", None) or "poisoned (watchdog)")
++                interval = getattr(self, "_watchdog_interval", 0.05)
++                stop_ev.wait(interval)
+ 
+-        threading.Thread(target = wd, daemon = True).start()
++        t = threading.Thread(target = wd, daemon = True)
++        self._wd_thread = t
++        t.start()
+ 
+     def begin_pass(self):
+         sync_host_torch_threads()
+@@ -2830,7 +2854,11 @@ class MoeCpuHost:
+                                 out.index_add_(0, idx_s, dy_h)
+                                 del dy, dy_h
+                     finally:
+-                        st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
++                        try:
++                            st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
++                        except Exception as ev_exc:
++                            self.poison(f"failed to record stage-slot completion event: {ev_exc}")
++                            raise
+ 
+                     # Keep the double-buffer pipeline full: immediately enqueue next unstarted batch
+                     if next_enq < len(batches):
+@@ -2866,6 +2894,15 @@ class MoeCpuHost:
+             self.shutdown()
+ 
+     def shutdown(self):
++        import threading
++        wd_stop = getattr(self, "_wd_stop", None)
++        wd_thread = getattr(self, "_wd_thread", None)
++        self._wd_stop = None
++        self._wd_thread = None
++        if wd_stop is not None:
++            wd_stop.set()
++        if wd_thread is not None and wd_thread is not threading.current_thread():
++            wd_thread.join(timeout = 2.0)
+         if self.proc is not None:
+             try:
+                 if self.started and self.shm is not None:
+diff --git a/exllamav3/modules/block_sparse_mlp_cpu.py b/exllamav3/modules/block_sparse_mlp_cpu.py
+index f58885da..0503e512 100644
+--- a/exllamav3/modules/block_sparse_mlp_cpu.py
++++ b/exllamav3/modules/block_sparse_mlp_cpu.py
+@@ -65,9 +65,30 @@ def _expert_stats_path(config, num_experts):
+     return os.path.join(root, key + ".json")
+ 
+ 
++def _valid_layer_counts(counts, num_experts: int | None = None):
++    """Validate a per-layer routing frequency vector: must be a non-empty list/tuple of finite
++    non-negative numbers (excluding bool) matching `num_experts` when given. Returns a clean
++    list[float] or None if malformed."""
++    import math
++    if not isinstance(counts, (list, tuple)) or not counts:
++        return None
++    if num_experts is not None and len(counts) != num_experts:
++        return None
++    out = []
++    for c in counts:
++        if isinstance(c, bool) or not isinstance(c, (int, float)):
++            return None
++        v = float(c)
++        if not math.isfinite(v) or v < 0.0:
++            return None
++        out.append(v)
++    return out
++
++
+ def _load_stats_layers(path: str) -> dict:
+     """Load per-layer routing frequency counts from a JSON file, accepting both nested
+     {"layers": {layer_key: counts, ...}} profiles and flat {layer_key: counts, ...} dicts.
++    Non-layer metadata keys (e.g. "model_dir") and malformed per-layer entries are filtered out.
+     Returns {} on missing, unreadable, or malformed files."""
+     import json
+     try:
+@@ -77,10 +98,20 @@ def _load_stats_layers(path: str) -> dict:
+         return {}
+     if not isinstance(d, dict):
+         return {}
+-    layers = d.get("layers")
+-    if isinstance(layers, dict):
+-        return layers
+-    return d
++    if "layers" in d:
++        raw = d["layers"]
++        if not isinstance(raw, dict):
++            return {}
++    else:
++        raw = d
++    out = {}
++    for k, v in raw.items():
++        if not isinstance(k, str):
++            continue
++        vc = _valid_layer_counts(v)
++        if vc is not None:
++            out[k] = vc
++    return out
+ 
+ 
+ def _expert_stats_load(config, num_experts):
+@@ -585,8 +616,8 @@ def plan_heterogeneous_cpu_split(config, modules):
+     items = []  # (module, E, eff_split, bpe, sorted_expected_hits_per_tok, min_gpu)
+     for m in eligible:
+         E = m.num_experts
+-        counts = _load_split_stats(config, E, cache = profile_cache).get(m.key)
+-        if not counts or len(counts) != E:
++        counts = _valid_layer_counts(_load_split_stats(config, E, cache = profile_cache).get(m.key), E)
++        if counts is None:
+             continue
+         tot = float(sum(counts))
+         if tot <= 0.0:
+@@ -1216,10 +1247,13 @@ class BlockSparseMLP_CPU:
+         counts = None
+         if not self.tid2eid_key:
+             stats_path = os.environ.get("EXL3_MOE_CPU_SPLIT_STATS")
+-            counts = _load_split_stats(self.config, self.num_experts).get(self.key)
++            counts = _valid_layer_counts(
++                _load_split_stats(self.config, self.num_experts).get(self.key),
++                self.num_experts,
++            )
+             if stats_path and counts is None:
+-                print(f" !! {self.key}: no routing stats for layer, tail placement unpermuted")
+-        if counts is not None and len(counts) == self.num_experts:
++                print(f" !! {self.key}: no valid routing stats for layer, tail placement unpermuted")
++        if counts is not None:
+             perm = sorted(range(self.num_experts), key = lambda e: -counts[e])
+             self._split_perm = perm
+             if self.gated:
+diff --git a/tests/generator/test_verify_sync.py b/tests/generator/test_verify_sync.py
+index 269e9f42..be832bcc 100644
+--- a/tests/generator/test_verify_sync.py
++++ b/tests/generator/test_verify_sync.py
+@@ -195,3 +195,53 @@ def test_hot_poll_cleared_on_exception_cancel_clear_close(monkeypatch):
+     g.close()
+     assert g._decode_hot is False
+     assert calls[-1] == (False, False)
++
++    # 6. Early iterate() failure (recurrent_checkpoint) clears _decode_hot
++    calls.clear()
++    g.active_jobs = [_PrefilledJob()]
++    g._decode_hot = True
++    g.recurrent_cache = object()
++    g.recurrent_checkpoint = lambda: (_ for _ in ()).throw(RuntimeError("ckpt boom"))
++    with pytest.raises(RuntimeError, match = "ckpt boom"):
++        g.iterate()
++    assert g._decode_hot is False
++    assert calls[-1] == (False, False)
++    g.recurrent_cache = None
++
++    # 7. Early iterate() failure (pipeline.flush) clears _decode_hot
++    calls.clear()
++    g.active_jobs = [_PrefilledJob()]
++    g._decode_hot = True
++    g.pipeline = SimpleNamespace(
++        busy = True,
++        flush = lambda: (_ for _ in ()).throw(RuntimeError("pipe boom")),
++    )
++    with pytest.raises(RuntimeError, match = "pipe boom"):
++        g.iterate()
++    assert g._decode_hot is False
++    assert calls[-1] == (False, False)
++    g.pipeline = None
++
++    # 8. Late iterate() failure (update_visualizer / write_behind) clears _decode_hot
++    calls.clear()
++    g.active_jobs = [_PrefilledJob()]
++    g._decode_hot = False
++    g.iterate_gen = lambda results, draft_tokens = None: None
++    g.visualizer = object()
++    g.update_visualizer = lambda: (_ for _ in ()).throw(RuntimeError("vis boom"))
++    with pytest.raises(RuntimeError, match = "vis boom"):
++        g.iterate()
++    assert g._decode_hot is False
++    assert calls[-1] == (False, False)
++    g.visualizer = None
++
++    calls.clear()
++    g.active_jobs = [_PrefilledJob()]
++    g._decode_hot = False
++    g.disk_page_cache = object()
++    g.disk_cache_write_interval = 1
++    g.write_behind = lambda: (_ for _ in ()).throw(RuntimeError("wb boom"))
++    with pytest.raises(RuntimeError, match = "wb boom"):
++        g.iterate()
++    assert g._decode_hot is False
++    assert calls[-1] == (False, False)
+diff --git a/tests/moe_cpu/test_moe_split_safety.py b/tests/moe_cpu/test_moe_split_safety.py
+index fb1c8dfa..cce14898 100644
+--- a/tests/moe_cpu/test_moe_split_safety.py
++++ b/tests/moe_cpu/test_moe_split_safety.py
+@@ -686,3 +686,119 @@ def test_single_expert_fallback_act6_clamped_relu2(device):
+             assert got[0, 1].item() == 0.0
+             assert got[0, 2].item() == 0.0
+             torch.testing.assert_close(got.cpu().float(), expected.float(), rtol = 2e-3, atol = 0.25)
++
++
++def test_watchdog_detects_latched_abort_and_unblocks_memop_wait(device, ring):
++    """P1 regression: under EXL3_MOE_MEMOPS=1, a discard timeout latches abort=1 without
++    publishing consumed. Even while the worker process is still alive (skipping aborted jobs),
++    the watchdog must detect latched abort, invoke poison(), and monotonically unblock queued
++    stream memop waits (including a later wait after a non-monotonic memop write) without
++    leaking stale payload."""
++    from types import SimpleNamespace
++
++    orig_timeout = ext.exl3_moe_get_wait_timeout_ns()
++    ext.exl3_moe_cpu_set_memops(True)
++    ext.exl3_moe_set_wait_timeout_ns(50_000_000)  # 50 ms
++    host = _make_fake_host(ring, device)
++    host.proc = SimpleNamespace(is_alive = lambda: True)
++    host._watchdog_interval = 0.01
++    host.seq = 2
++    host.wseq = 1
++    host._start_watchdog()
++    try:
++        slot = ring.slots[0]
++        slot["out"].fill_(777.0)
++        dev_count = torch.tensor([1, 0, 0, 0], dtype = torch.int32, device = device)
++        final_out = torch.full((2, ring.ho), 1.5, dtype = torch.float, device = device)
++
++        # 1. Discard times out -> latches abort=1 without publishing consumed
++        ext.exl3_moe_split_discard(slot["done"], 1, slot["consumed"], ring.abort_dev)
++        # 2. Queued memop wait on consumed>=1 (no timeout under memops=1)
++        ext.exl3_moe_flag_wait(slot["consumed"], 1, ring.abort_dev)
++        # 3. Queued memop plain write lowers consumed back to 1, followed by a second wait >=2
++        #    (proves watchdog stays alive while poisoned and re-unblocks queued memop chains)
++        ext.exl3_moe_flag_write(slot["consumed"], 1, ring.abort_dev)
++        ext.exl3_moe_flag_wait(slot["consumed"], 2, ring.abort_dev)
++        # 4. Queued collect must unblock and skip adding stale host payload (777.0)
++        ext.exl3_moe_split_collect_fused(
++            final_out, slot["out_dev"], dev_count, 0, ring.ho,
++            slot["done"], 2, slot["consumed"], ring.abort_dev,
++        )
++
++        t0 = time.perf_counter()
++        torch.cuda.synchronize(device)
++        elapsed = time.perf_counter() - t0
++        assert elapsed < 3.0, f"stream waited too long ({elapsed:.2f}s) -- watchdog failed to unblock memops"
++        assert host._poisoned, "watchdog must mark host poisoned on latched abort"
++        assert ring.abort_val == 1
++        assert torch.equal(final_out, torch.full_like(final_out, 1.5)), "stale payload leaked after abort"
++        with pytest.raises(RuntimeError, match = "poisoned"):
++            host.check_healthy()
++    finally:
++        if host._wd_stop is not None:
++            host._wd_stop.set()
++        if host._wd_thread is not None:
++            host._wd_thread.join(timeout = 2.0)
++        host.v_abort = host.v_jobs_tail = host.v_jobs_head = host.slots = host.shm = None
++        ext.exl3_moe_set_wait_timeout_ns(orig_timeout)
++        ext.exl3_moe_cpu_set_memops(MOE_MEMOPS)
++
++
++def test_finish_prefill_wconsumed_event_failure_poisons_host(device, ring, monkeypatch):
++    """If recording wconsumed_ev[ws] fails in finish_prefill's finally block, the host must
++    be poisoned so the stage ring cannot be reused without a completion dependency."""
++    ext.exl3_moe_cpu_set_memops(False)
++    try:
++        host = _make_fake_host(ring, device)
++        host.batch_recon = False
++        host.num_wslots = 2
++        host.wslot_size = 4096
++        host.batch_experts = 1
++        host.pinned = False
++        host.specs = [{
++            "hi": ring.hi, "ho": ring.ho, "gated": False, "activation": 6,
++            "act_limit": 16.0, "act_limit2": 0.0, "interm_fp32": False,
++            "proj_dims": {"u": (16, 16, 2), "d": (16, 16, 2)},
++        }]
++        host.aux = {0: {
++            "suh_u": [torch.ones((16,), dtype = torch.half, device = device)],
++            "svh_u": [torch.ones((16,), dtype = torch.half, device = device)],
++            "suh_d": [torch.ones((16,), dtype = torch.half, device = device)],
++            "svh_d": [torch.ones((16,), dtype = torch.half, device = device)],
++        }}
++
++        class _BrokenEvent:
++            def record(self, stream = None):
++                raise RuntimeError("event record failed")
++
++        st = {
++            "copy_stream": torch.cuda.Stream(device = device),
++            "vram_slots": [torch.zeros((2048,), dtype = torch.int16, device = device) for _ in range(2)],
++            "wready_ev": [torch.cuda.Event() for _ in range(2)],
++            "wconsumed_ev": [_BrokenEvent(), _BrokenEvent()],
++            "w_scratch": torch.zeros((4096,), dtype = torch.half, device = device),
++        }
++        monkeypatch.setattr(host, "_dq_linear",
++                            lambda x, *a, **k: torch.zeros((x.shape[0], ring.ho),
++                                                           dtype = k.get("out_dtype", torch.half), device = device))
++        state = {
++            "layer_idx": 0, "y": torch.randn((4, ring.hi), dtype = torch.half, device = device),
++            "st": st, "spec": host.specs[0], "aux": host.aux[0],
++            "gated": False, "blocks": None, "pinned_chunks": 0,
++            "exp_b": 256, "gb": 0, "ub": 128, "pd": host.specs[0]["proj_dims"],
++            "layout": ((0, 0), (0, 0), (0, 0)), "restore": False, "abort": ring.abort_dev,
++            "fused_t": 0, "batches": [[0]], "prefetched_ws": [0], "next_enqueue": 1,
++            "counts_h": [4], "offs": [0],
++            "token_sorted": torch.arange(4, dtype = torch.long, device = device),
++            "weight_sorted": torch.ones((4,), dtype = torch.float, device = device),
++            "tail_jobs": [], "tidx": None, "out_t": None, "tail_ho": ring.ho,
++            "_consumed": False, "_discarded": False,
++        }
++        with pytest.raises(RuntimeError, match = "event record failed"):
++            host.finish_prefill(state)
++        assert host._poisoned, "host must be poisoned when wconsumed_ev.record fails"
++        assert ring.abort_val == 1
++        with pytest.raises(RuntimeError, match = "poisoned"):
++            host.check_healthy()
++    finally:
++        ext.exl3_moe_cpu_set_memops(MOE_MEMOPS)
+diff --git a/tests/moe_cpu/test_split_balance.py b/tests/moe_cpu/test_split_balance.py
+index d7b72450..5d7a3640 100644
+--- a/tests/moe_cpu/test_split_balance.py
++++ b/tests/moe_cpu/test_split_balance.py
+@@ -181,3 +181,87 @@ def test_unified_stats_loader_nested_flat_and_missing(tmp_path, monkeypatch):
+     assert _load_split_stats(cfg, E) == {}
+     plan_heterogeneous_cpu_split(cfg, mods)
+     assert "text" not in cfg.infer_params.moe_cpu_split_plan
++
++
++def test_stats_loader_filters_flat_metadata_and_malformed_counts(tmp_path, monkeypatch):
++    """_load_stats_layers must filter non-layer metadata keys (e.g. model_dir) from flat
++    dicts so save_expert_stats never folds metadata into layers, and malformed per-layer
++    counts in valid JSON must degrade gracefully in both planner and loader."""
++    import torch
++    import exllamav3.modules.block_sparse_mlp_cpu as bsm_cpu
++    from exllamav3.modules.block_sparse_mlp_cpu import (
++        _load_split_stats,
++        _load_stats_layers,
++        _valid_layer_counts,
++        save_expert_stats,
++    )
++
++    E = 8
++    shapes = {f"L{li}.u0": [48, 256, 40] for li in range(2)}
++    shapes.update({f"L{li}.d0": [256, 48, 40] for li in range(2)})
++    cfg = _make_config(tmp_path, shapes, split_k = 4)
++    mods = [_FakeMoE(cfg, f"L{li}", E, topk = 2) for li in range(2)]
++
++    # 1. Legacy flat dict with non-layer metadata keys -> metadata stripped, valid layers kept
++    flat_meta = {
++        "model_dir": "/legacy/path",
++        "version": 1,
++        "L0": [10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0],
++        "L1": [50.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
++    }
++    stats_dir = tmp_path / "stats_dir"
++    stats_dir.mkdir()
++    monkeypatch.setattr(bsm_cpu, "EXPERT_STATS_DIR", str(stats_dir))
++    monkeypatch.delenv("EXL3_MOE_CPU_SPLIT_STATS", raising = False)
++    prof_path = bsm_cpu._expert_stats_path(cfg, E)
++    with open(prof_path, "w") as f:
++        json.dump(flat_meta, f)
++
++    loaded = _load_stats_layers(prof_path)
++    assert "model_dir" not in loaded and "version" not in loaded
++    assert set(loaded.keys()) == {"L0", "L1"}
++
++    # save_expert_stats merging into that file must never fold model_dir into saved["layers"]
++    fake_reg = [SimpleNamespace(
++        config = cfg,
++        key = "L0",
++        num_experts = E,
++        tid2eid_key = None,
++        _split_step_count = bsm_cpu._STATS_MIN_STEPS + 1,
++        _split_hist = torch.tensor([1.0] * E),
++        _split_perm = list(range(E)),
++    )]
++    cfg.infer_params.moe_cpu_swap_modules = fake_reg
++    save_expert_stats(cfg.infer_params)
++    saved = json.loads(open(prof_path).read())
++    assert "model_dir" in saved and "layers" in saved
++    assert "model_dir" not in saved["layers"] and "version" not in saved["layers"]
++    assert set(saved["layers"].keys()) == {"L0", "L1"}
++
++    # 2. Valid JSON with malformed per-layer counts -> degrades gracefully without raising
++    malformed = {
++        "layers": {
++            "L0": "not_a_list",
++            "L1": [1.0, "bad", 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
++            "L2": [True, False, 1, 2, 3, 4, 5, 6],
++            "L3": [1.0, -2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
++            "L4": [1.0, 2.0],  # wrong length for E=8
++        }
++    }
++    mal_p = tmp_path / "malformed.json"
++    mal_p.write_text(json.dumps(malformed))
++    monkeypatch.setenv("EXL3_MOE_CPU_SPLIT_STATS", str(mal_p))
++    monkeypatch.setenv("EXL3_MOE_SPLIT_BALANCE", "1")
++    assert set(_load_split_stats(cfg, E).keys()) == {"L4"}
++    assert _valid_layer_counts(_load_split_stats(cfg, E).get("L4"), E) is None
++    assert _valid_layer_counts([float("nan")] * E, E) is None
++    assert _valid_layer_counts([float("inf")] * E, E) is None
++    # Planner must not raise; falls back cleanly to uniform (no plan entry)
++    plan_heterogeneous_cpu_split(cfg, mods)
++    assert "text" not in cfg.infer_params.moe_cpu_split_plan
++
++    # 3. Non-dict "layers" field -> returns {} cleanly
++    bad_layers_p = tmp_path / "bad_layers.json"
++    bad_layers_p.write_text(json.dumps({"model_dir": "/x", "layers": [1, 2, 3]}))
++    monkeypatch.setenv("EXL3_MOE_CPU_SPLIT_STATS", str(bad_layers_p))
++    assert _load_split_stats(cfg, E) == {}

@@ -1,10 +1,10 @@
 # ExLlamaV3 with this recipe's RDNA4 patches + TabbyAPI, for the RX 9070 / 9070 XT (gfx1201). Serves Qwen4-35B-A3B by
-# default (256k shared context, 4 slots, or CTX=1m for native 1M context, part of its experts on the CPU), Qwen3.8-27B
-# with MODEL=qwen38 (or MODEL=qwen; 96k/128k), Inkling 2 Mini with MODEL=inkling (128k), or Muse-Glimmer-1.5-30B with
-# MODEL=glimmer (3.0 bpw, 256k) or MODEL=glimmer35 (3.5 bpw, 128k); the models are mounted, not baked in
-# (container/README.md).
-# setup/install_tabby.sh also copies the prompt templates in serve/templates/ (Qwen4's qwen4-effort-aliases) into
-# tabbyAPI/templates/, so they are in the image.
+# default (256k shared context, 4 slots, or CTX=1m for native 1M context, part of its experts on the CPU),
+# NemoChonk-Nano-95B-A7B with MODEL=nemochonk (256k, 368/512 CPU experts, MTP dyn3), Qwen3.8-27B with MODEL=qwen38
+# (or MODEL=qwen; 96k/128k), Inkling 2 Mini with MODEL=inkling (128k), or Muse-Glimmer-1.5-30B with MODEL=glimmer
+# (3.0 bpw, 256k) or MODEL=glimmer35 (3.5 bpw, 128k); the models are mounted, not baked in (container/README.md).
+# setup/install_tabby.sh also copies the prompt templates in serve/templates/ (Qwen4's qwen4-effort-aliases and
+# NemoChonk's nemochonk-low-default) into tabbyAPI/templates/, so they are in the image.
 #
 # The build stage runs the recipe's own setup scripts (setup/) at RECIPE_COMMIT on AMD's ROCm dev image, so the
 # extension is built exactly as the README's install builds it. The runtime stage needs no ROCm: the extension

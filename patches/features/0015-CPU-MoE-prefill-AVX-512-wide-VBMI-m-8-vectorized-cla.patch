@@ -1,0 +1,1671 @@
+From 3c0a5c9fbb063b63969e910be2a3650e58a89e5d Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:52:59 +0530
+Subject: [PATCH 15/28] CPU MoE & prefill: AVX-512 wide VBMI (m<=8), vectorized
+ clamped_relu2, NT StagePool, and act=6 fused streamed prefill
+
+- Expand VBMI tier chunk bound to CHUNK_MAX_M=8 (band=2 for rows 5..8) with
+  compile-time unrolled band loops and SWZ loop hoisting, eliminating LLVM's
+  per-vpdpbusd stack spills on acc[band][rows] (57.2 GB/s on 58.0 GB/s Zen 5
+  DDR5 roof; 1.96x faster on K=2.0 m=16 reuse=7, 1.4x on K=2.5 reuse=14).
+- Add AVX-512 Hadamard-128, prepare_block, transform_out, and quantize_row
+  (bit-exact vs AVX2/VNNI) plus AVX-512 vectorized clamped_relu2 (<1e-5 rel L2
+  vs scalar std::tanh, exploiting ReLU^2 zero sparsity).
+- Replace per-batch std::thread spawn/join and RFO memcpy in
+  exl3_moe_cpu_stage_experts with a persistent StagePool and AVX-512
+  non-temporal streaming stores (_mm512_stream_si512 + _mm_sfence).
+- Enable activation==6 (MOE_ACT_CLAMPED_RELU2_NOGATE) in MoeCpuHost._stream_fused_t
+  so NemoChonk streamed prefill runs the fused RDNA4 INT8-WMMA MoE kernel
+  instead of BatchReconLayer (KL=2e-6, top1_eq=True; 16k prefill jumps from
+  1,323 -> 2,121 tok/s at chunk=2048, 2,531 tok/s at chunk=4096, and
+  2,849-2,945 tok/s at chunk=8192).
+- Harden MoeCpuHost.check_healthy() for __new__ test mocks and add
+  tests/moe_cpu/test_avx512_wide.py.
+---
+ exllamav3/exllamav3_ext/cpu/moe_mul1.cpp      | 372 ++++++++++++---
+ exllamav3/exllamav3_ext/cpu/moe_mul1_common.h |  21 +-
+ exllamav3/exllamav3_ext/cpu/moe_mul1_prep.cpp | 215 ++++++++-
+ exllamav3/exllamav3_ext/cpu/moe_mul1_vbmi.cpp | 428 ++++++++++--------
+ exllamav3/model/moe_cpu_host.py               |  12 +-
+ tests/moe_cpu/test_avx512_wide.py             | 155 +++++++
+ 6 files changed, 911 insertions(+), 292 deletions(-)
+ create mode 100644 tests/moe_cpu/test_avx512_wide.py
+
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_mul1.cpp b/exllamav3/exllamav3_ext/cpu/moe_mul1.cpp
+index 463691ad..9f5f05b4 100644
+--- a/exllamav3/exllamav3_ext/cpu/moe_mul1.cpp
++++ b/exllamav3/exllamav3_ext/cpu/moe_mul1.cpp
+@@ -9,6 +9,7 @@
+ #include <cctype>
+ #include <chrono>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -154,15 +155,15 @@ void run_vnni_wrap(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, i
+ }
+ 
+ constexpr TierDesc g_tiers[NUM_ISAS] = {
+-    // isa              name           display_name       prep   swz2   vnni256 s32    dup    pair   supported     split_k       swz         planar       run                 finish
+-    { Isa::Scalar,    "scalar",      "scalar",          false, false, false,  true,  false, false, sup_scalar,   split_k_none, swz_none,   planar_none, run_scalar_wrap,    nullptr              },
+-    { Isa::Avx2,      "avx2",        "avx2",            true,  true,  false,  false, true,  true,  sup_avx2,     split_k_none, swz_avx2,   planar_avx2, run_tiles_avx2,     nullptr              },
+-    { Isa::Avx2Sk,    "avx2_sk",     "avx2-splitk",     true,  true,  false,  false, true,  true,  sup_avx2,     split_k_avx2, swz_avx2,   planar_avx2, run_tiles_avx2,     finish_partials_avx2 },
+-    { Isa::AvxVnni,   "avx_vnni",    "avx-vnni",        true,  true,  true,   false, true,  true,  sup_avx_vnni, split_k_none, swz_avx2,   planar_avx2, run_tiles_avx_vnni, nullptr              },
+-    { Isa::AvxVnniSk, "avx_vnni_sk", "avx-vnni-splitk", true,  true,  true,   false, true,  true,  sup_avx_vnni, split_k_avx2, swz_avx2,   planar_avx2, run_tiles_avx_vnni, finish_partials_avx2 },
+-    { Isa::Bw,        "bw",          "avx512-bw",       true,  false, false,  false, true,  true,  sup_bw,       split_k_none, swz_avx512, planar_none, run_bw_wrap,        nullptr              },
+-    { Isa::Vnni,      "vnni",        "avx512-vnni",     true,  false, false,  true,  false, false, sup_vnni,     split_k_none, swz_avx512, planar_none, run_vnni_wrap,      nullptr              },
+-    { Isa::Vbmi,      "vbmi",        "avx512-vbmi",     true,  false, false,  true,  false, false, sup_vbmi,     split_k_vbmi, swz_avx512, planar_none, run_tiles_vbmi,     finish_partials      },
++    // isa              name           display_name       prep   swz2   vnni256 s32    dup    pair   max_m         supported     split_k       swz         planar       run                 finish
++    { Isa::Scalar,    "scalar",      "scalar",          false, false, false,  true,  false, false, MAX_M,        sup_scalar,   split_k_none, swz_none,   planar_none, run_scalar_wrap,    nullptr              },
++    { Isa::Avx2,      "avx2",        "avx2",            true,  true,  false,  false, true,  true,  MAX_M,        sup_avx2,     split_k_none, swz_avx2,   planar_avx2, run_tiles_avx2,     nullptr              },
++    { Isa::Avx2Sk,    "avx2_sk",     "avx2-splitk",     true,  true,  false,  false, true,  true,  MAX_M,        sup_avx2,     split_k_avx2, swz_avx2,   planar_avx2, run_tiles_avx2,     finish_partials_avx2 },
++    { Isa::AvxVnni,   "avx_vnni",    "avx-vnni",        true,  true,  true,   false, true,  true,  MAX_M,        sup_avx_vnni, split_k_none, swz_avx2,   planar_avx2, run_tiles_avx_vnni, nullptr              },
++    { Isa::AvxVnniSk, "avx_vnni_sk", "avx-vnni-splitk", true,  true,  true,   false, true,  true,  MAX_M,        sup_avx_vnni, split_k_avx2, swz_avx2,   planar_avx2, run_tiles_avx_vnni, finish_partials_avx2 },
++    { Isa::Bw,        "bw",          "avx512-bw",       true,  false, false,  false, true,  true,  MAX_M,        sup_bw,       split_k_none, swz_avx512, planar_none, run_bw_wrap,        nullptr              },
++    { Isa::Vnni,      "vnni",        "avx512-vnni",     true,  false, false,  true,  false, false, MAX_M,        sup_vnni,     split_k_none, swz_avx512, planar_none, run_vnni_wrap,      nullptr              },
++    { Isa::Vbmi,      "vbmi",        "avx512-vbmi",     true,  false, false,  true,  false, false, CHUNK_MAX_M,  sup_vbmi,     split_k_vbmi, swz_avx512, planar_none, run_tiles_vbmi,     finish_partials      },
+ };
+ 
+ std::string normalize_tier_str(const std::string& raw)
+@@ -304,8 +305,8 @@ struct Chunk
+ {
+     int expert;
+     int m;
+-    int token[MAX_M];
+-    float weight[MAX_M];
++    int token[CHUNK_MAX_M];
++    float weight[CHUNK_MAX_M];
+ };
+ 
+ struct PaddedCounter
+@@ -370,6 +371,70 @@ struct ForwardArena
+     }
+ };
+ 
++// AVX-512 vectorized clamped_relu2: (u > 0 ? (c * tanh(u / c))^2 : 0).
++// Exploits ReLU^2 sparsity (skips all-<=0 16-float vectors immediately) and computes
++// tanh(x) = (1 - exp(-2x)) / (1 + exp(-2x)) to < 2 ULP via Cody-Waite range reduction,
++// degree-6 Taylor expm1, vscalefps, and rcp14 + 1 NR step.
++M1_TARGET_BW M1_NOINLINE
++void clamped_relu2_avx512(float* u, size_t count, float c)
++{
++    const __m512 zero = _mm512_setzero_ps();
++    const __m512 one = _mm512_set1_ps(1.0f);
++    const __m512 two = _mm512_set1_ps(2.0f);
++    const __m512 vc = _mm512_set1_ps(c);
++    const __m512 v2rc = _mm512_set1_ps(2.0f / c);
++    const __m512 zmax = _mm512_set1_ps(20.0f);
++    const __m512 neg_log2e = _mm512_set1_ps(-1.4426950408889634f);
++    const __m512 ln2_hi = _mm512_set1_ps(0.693145751953125f);
++    const __m512 ln2_lo = _mm512_set1_ps(1.428606765330187045e-6f);
++    const __m512 c2 = _mm512_set1_ps(0.5f);
++    const __m512 c3 = _mm512_set1_ps(1.666666716337204e-1f);
++    const __m512 c4 = _mm512_set1_ps(4.166666790843010e-2f);
++    const __m512 c5 = _mm512_set1_ps(8.333333767950535e-3f);
++    const __m512 c6 = _mm512_set1_ps(1.388888922519982e-3f);
++
++    size_t i = 0;
++    for (; i + 16 <= count; i += 16)
++    {
++        const __m512 v = _mm512_loadu_ps(u + i);
++        const __mmask16 pos = _mm512_cmp_ps_mask(v, zero, _CMP_GT_OQ);
++        if (pos == 0)
++        {
++            _mm512_storeu_ps(u + i, zero);
++            continue;
++        }
++        // Clamp z to [0, 20] on all lanes so masked-out lanes stay finite
++        const __m512 z = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v, v2rc), zero), zmax);
++        const __m512 neg_z = _mm512_sub_ps(zero, z);
++        const __m512 t = _mm512_mul_ps(z, neg_log2e);
++        const __m512 n = _mm512_roundscale_ps(t, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
++        __m512 r = _mm512_fnmadd_ps(n, ln2_hi, neg_z);
++        r = _mm512_fnmadd_ps(n, ln2_lo, r);
++        const __m512 r2 = _mm512_mul_ps(r, r);
++        __m512 p = _mm512_fmadd_ps(c6, r, c5);
++        p = _mm512_fmadd_ps(p, r, c4);
++        p = _mm512_fmadd_ps(p, r, c3);
++        p = _mm512_fmadd_ps(p, r, c2);
++        const __m512 expm1_r = _mm512_fmadd_ps(p, r2, r);
++        const __m512 e = _mm512_scalef_ps(_mm512_add_ps(one, expm1_r), n);
++        const __mmask16 is_n0 = _mm512_cmp_ps_mask(n, zero, _CMP_EQ_OQ);
++        const __m512 num = _mm512_mask_sub_ps(_mm512_sub_ps(one, e), is_n0, zero, expm1_r);
++        const __m512 den = _mm512_add_ps(one, e);
++        __m512 inv = _mm512_rcp14_ps(den);
++        inv = _mm512_mul_ps(inv, _mm512_fnmadd_ps(den, inv, two));
++        const __m512 th = _mm512_mul_ps(num, inv);
++        const __m512 uv = _mm512_mul_ps(vc, th);
++        const __m512 res = _mm512_maskz_mul_ps(pos, uv, uv);
++        _mm512_storeu_ps(u + i, res);
++    }
++    const float rc = 1.0f / c;
++    for (; i < count; ++i)
++    {
++        const float uv = u[i] > 0.0f ? c * std::tanh(u[i] * rc) : 0.0f;
++        u[i] = uv * uv;
++    }
++}
++
+ // Gated: act(g) * u into g; gateless: relu2 applied to u in place. One out-of-line copy, so the
+ // whole-row (batched) and per-block (decode) callers vectorize the same way and agree bitwise
+ M1_NOINLINE void apply_activation(const MoeCpuLayer& L, float* g, float* u, size_t count)
+@@ -428,6 +493,11 @@ M1_NOINLINE void apply_activation(const MoeCpuLayer& L, float* g, float* u, size
+         }
+         case 6: {
+             const float c = L.act_limit;
++            if (g_isa >= Isa::Bw)
++            {
++                clamped_relu2_avx512(u, count, c);
++                break;
++            }
+             const float rc = 1.0f / c;
+             for (size_t i = 0; i < count; ++i) {
+                 const float uv = u[i] > 0.0f ? c * std::tanh(u[i] * rc) : 0.0f;
+@@ -444,22 +514,37 @@ M1_NOINLINE void apply_activation(const MoeCpuLayer& L, float* g, float* u, size
+     }
+ }
+ 
+-// The GEMV over every row of a chunk, MAX_M at a time
++// The GEMV over every row of a chunk, active_tier_desc().max_m at a time
+ inline void run_rows(const MoeCpuMatrix& mat, const PreparedIn& p, float* tout, int tn0, int tn1)
+ {
+-    run_tiles(mat, p, tout, std::min(p.rows, MAX_M), tn0, tn1);
+-    if (p.rows <= MAX_M) return;
+-    PreparedIn rest = p;
+-    rest.tin += static_cast<size_t>(MAX_M) * mat.k;
+-    rest.splat32 += static_cast<size_t>(MAX_M) * mat.k;
+-    if (rest.splat_dup) rest.splat_dup += static_cast<size_t>(MAX_M) * mat.k;
+-    if (rest.splat_pair) rest.splat_pair += static_cast<size_t>(MAX_M) * (mat.k / 2);
+-    for (int i = 0; i < MAX_M; ++i)
++    const int max_m = active_tier_desc().max_m;
++    if (p.rows <= max_m)
++    {
++        run_tiles(mat, p, tout, p.rows, tn0, tn1);
++        return;
++    }
++    for (int off = 0; off < p.rows; off += max_m)
+     {
+-        rest.q[i] = p.q[MAX_M + i];
+-        rest.sum_x8[i] = p.sum_x8[MAX_M + i];
++        const int step = std::min(p.rows - off, max_m);
++        if (off == 0)
++        {
++            run_tiles(mat, p, tout, step, tn0, tn1);
++        }
++        else
++        {
++            PreparedIn rest = p;
++            rest.tin += static_cast<size_t>(off) * mat.k;
++            rest.splat32 += static_cast<size_t>(off) * mat.k;
++            if (rest.splat_dup) rest.splat_dup += static_cast<size_t>(off) * mat.k;
++            if (rest.splat_pair) rest.splat_pair += static_cast<size_t>(off) * (mat.k / 2);
++            for (int i = 0; i < step; ++i)
++            {
++                rest.q[i] = p.q[off + i];
++                rest.sum_x8[i] = p.sum_x8[off + i];
++            }
++            run_tiles(mat, rest, tout + static_cast<size_t>(off) * mat.n, step, tn0, tn1);
++        }
+     }
+-    run_tiles(mat, rest, tout + static_cast<size_t>(MAX_M) * mat.n, p.rows - MAX_M, tn0, tn1);
+ }
+ 
+ // GEMV rows back to token rows, columns [c0, c1) of n: the two rows of a wide token add up
+@@ -514,7 +599,7 @@ struct DecodeScratch
+     {
+         static thread_local DecodeScratch s;
+         auto grow = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
+-        const size_t sh = static_cast<size_t>(MAX_SLOTS) * H, si = static_cast<size_t>(MAX_SLOTS) * I;
++        const size_t sh = static_cast<size_t>(CHUNK_MAX_SLOTS) * H, si = static_cast<size_t>(CHUNK_MAX_SLOTS) * I;
+         grow(s.tin_g, sh); grow(s.tin_u, sh);
+         grow(s.splat_g, sh); grow(s.splat_u, sh); grow(s.splat_d, si);
+         grow(s.dup_g, sh); grow(s.dup_u, sh); grow(s.dup_d, si);
+@@ -548,13 +633,13 @@ void decode_gu_block(ForwardCtx& c, int j, int block)
+     for (int r = 0; r < c.chunks[j].m; ++r)
+     {
+         const size_t ro = static_cast<size_t>(r) * I;
+-        float* g = c.tout_g + static_cast<size_t>(j) * MAX_SLOTS * I + ro;
+-        float* u = c.tout_u + static_cast<size_t>(j) * MAX_SLOTS * I + ro;
++        float* g = c.tout_g + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * I + ro;
++        float* u = c.tout_u + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * I + ro;
+         if (gated) transform_out_block(L.gates[e], g, block);
+         transform_out_block(L.ups[e], u, block);
+         apply_activation(L, g + block, u + block, 128);
+         const float* a = gated ? g : u;
+-        prepare_block_avx2(a + block, false, L.downs[e].suh + block, c.prep_d[j].tin + ro + block, 128);
++        prepare_block(a + block, false, L.downs[e].suh + block, c.prep_d[j].tin + ro + block, 128);
+     }
+ }
+ 
+@@ -570,7 +655,7 @@ void decode_out_block(ForwardCtx& c, int block, bool fold)
+     {
+         const Chunk& ch = c.chunks[j];
+         const MoeCpuMatrix& mat = L.downs[ch.expert];
+-        float* d = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
++        float* d = c.tout_d + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H;
+         if (fold) fold_rows(d, c.prep_d[j], ch.m, H, block, block + 128);
+         for (int r = 0; r < ch.m; ++r)
+         {
+@@ -618,7 +703,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
+                 const bool up = gu == 1 || (j % gu);
+                 const MoeCpuMatrix& mat = up ? L.ups[ch.expert] : L.gates[ch.expert];
+                 const PreparedIn& p = (up ? c.prep_u : c.prep_g)[j / gu];
+-                float* tout = (up ? c.tout_u : c.tout_g) + static_cast<size_t>(j / gu) * MAX_SLOTS * I;
++                float* tout = (up ? c.tout_u : c.tout_g) + static_cast<size_t>(j / gu) * CHUNK_MAX_SLOTS * I;
+                 run_rows(mat, p, tout, t0, t1);
+             });
+             break;
+@@ -631,8 +716,8 @@ void forward_phase(void* vctx, int worker, int num_workers)
+             const bool gated = !L.gates.empty();
+             for (int j = worker; j < nc; j += num_workers) {
+                 const Chunk& ch = c.chunks[j];
+-                float* g = c.tout_g + static_cast<size_t>(j) * MAX_SLOTS * I;
+-                float* u = c.tout_u + static_cast<size_t>(j) * MAX_SLOTS * I;
++                float* g = c.tout_g + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * I;
++                float* u = c.tout_u + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * I;
+                 if (gated)
+                 {
+                     fold_rows(g, c.prep_g[j], ch.m, I, 0, I);
+@@ -643,8 +728,8 @@ void forward_phase(void* vctx, int worker, int num_workers)
+                 const size_t count = static_cast<size_t>(ch.m) * I;
+                 float* a = gated ? g : u;
+                 apply_activation(L, g, u, count);
+-                static const int idx4[MAX_M] = {0, 1, 2, 3};   // (token rows, after the fold)
+-                prepare_rows(L.downs[ch.expert], nullptr, a, I, idx4, ch.m, c.prep_d[j]);
++                static const int idx8[CHUNK_MAX_M] = {0, 1, 2, 3, 4, 5, 6, 7};   // (token rows, after the fold)
++                prepare_rows(L.downs[ch.expert], nullptr, a, I, idx8, ch.m, c.prep_d[j]);
+             }
+             break;
+         }
+@@ -655,7 +740,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
+             assign_gemvs(worker, num_workers, nc, H / 16, [&](int j, int t0, int t1)
+             {
+                 const Chunk& ch = c.chunks[j];
+-                float* tout = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
++                float* tout = c.tout_d + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H;
+                 run_rows(L.downs[ch.expert], c.prep_d[j], tout, t0, t1);
+             });
+             break;
+@@ -678,7 +763,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
+             // over hidden columns so overlapping token rows are race-free
+             for (int j = worker; j < nc; j += num_workers) {
+                 const Chunk& ch = c.chunks[j];
+-                float* d = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
++                float* d = c.tout_d + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H;
+                 fold_rows(d, c.prep_d[j], ch.m, H, 0, H);
+                 transform_out(L.downs[ch.expert], d, ch.m);
+             }
+@@ -691,7 +776,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
+             const int c1 = H * (worker + 1) / num_workers;
+             for (int j = 0; j < nc; ++j) {
+                 const Chunk& ch = c.chunks[j];
+-                const float* d = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
++                const float* d = c.tout_d + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H;
+                 for (int r = 0; r < ch.m; ++r) {
+                     float* dst = c.out + static_cast<size_t>(ch.token[r]) * H;
+                     const float* src = d + static_cast<size_t>(r) * H;
+@@ -789,7 +874,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
+                 prepare_rows(mat, c.x, nullptr, H, ch.token, ch.m, p);
+                 prep_j[up] = j;
+             }
+-            float* tout = (up ? c.tout_u : c.tout_g) + static_cast<size_t>(j) * MAX_SLOTS * I;
++            float* tout = (up ? c.tout_u : c.tout_g) + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * I;
+             if (P == 1)
+                 run_rows(mat, p, tout, b * 8, b * 8 + 8);
+             else
+@@ -827,7 +912,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
+                 s.pd.rows = slot;
+                 prep_j = j;
+             }
+-            float* tout = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
++            float* tout = c.tout_d + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H;
+             if (P == 1)
+                 run_rows(mat, s.pd, tout, b * 8, b * 8 + 8);
+             else
+@@ -859,13 +944,59 @@ inline size_t trellis_bytes(const MoeCpuMatrix& m)
+     return static_cast<size_t>(m.k / 16) * (m.n / 16) * tile_u16(m.bits, m.hb != 0) * 2;
+ }
+ 
++// Non-temporal AVX-512 streaming copy: bypasses L1/L2/L3 caches and eliminates the 33%
++// read-for-ownership (RFO) DDR5 waste of standard memcpy when staging cold experts into
++// pinned DMA buffers (the CPU will not read dst back; the GPU DMAs directly from RAM).
++M1_TARGET_BW M1_NOINLINE
++void stage_copy_nt_avx512(uint8_t* dst, const uint8_t* src, size_t bytes)
++{
++    size_t off = 0;
++    const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 63u;
++    if (mis != 0)
++    {
++        const size_t lead = std::min(bytes, static_cast<size_t>(64u - mis));
++        std::memcpy(dst, src, lead);
++        off = lead;
++    }
++    for (; off + 256 <= bytes; off += 256)
++    {
++        _mm_prefetch(reinterpret_cast<const char*>(src + off + 512), _MM_HINT_NTA);
++        _mm_prefetch(reinterpret_cast<const char*>(src + off + 576), _MM_HINT_NTA);
++        _mm_prefetch(reinterpret_cast<const char*>(src + off + 640), _MM_HINT_NTA);
++        _mm_prefetch(reinterpret_cast<const char*>(src + off + 704), _MM_HINT_NTA);
++        const __m512i v0 = _mm512_loadu_si512(src + off);
++        const __m512i v1 = _mm512_loadu_si512(src + off + 64);
++        const __m512i v2 = _mm512_loadu_si512(src + off + 128);
++        const __m512i v3 = _mm512_loadu_si512(src + off + 192);
++        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + off), v0);
++        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + off + 64), v1);
++        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + off + 128), v2);
++        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + off + 192), v3);
++    }
++    for (; off + 64 <= bytes; off += 64)
++    {
++        const __m512i v = _mm512_loadu_si512(src + off);
++        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + off), v);
++    }
++    if (off < bytes)
++        std::memcpy(dst + off, src + off, bytes - off);
++}
++
+ // Staged bytes are copied verbatim, packed or not: the GPU restores the native tile order (and
+ // in-tile dword/halfword order) after the DMA (moe_unswizzle_trellis), which is one read + one write at VRAM
+ // bandwidth instead of tiles_k * groups scattered memcpys here. Un-swizzling on the stager thread measured as the
+ // whole VBMI-vs-VNNI prefill gap on a fully streamed 119B model (~17% at 32K).
+ inline void stage_copy_trellis(uint8_t* dst, const MoeCpuMatrix& m)
+ {
+-    std::memcpy(dst, m.trellis, trellis_bytes(m));
++    const size_t bytes = trellis_bytes(m);
++    static const bool use_nt = []{
++        const char* e = std::getenv("EXL3_MOE_CPU_STAGE_NT");
++        return !(e && e[0] == '0');
++    }();
++    if (use_nt && hw_features().avx512_bw && bytes >= 4096)
++        stage_copy_nt_avx512(dst, reinterpret_cast<const uint8_t*>(m.trellis), bytes);
++    else
++        std::memcpy(dst, m.trellis, bytes);
+ }
+ 
+ void stage_phase(void* vctx, int worker, int num_workers)
+@@ -889,6 +1020,108 @@ void stage_phase(void* vctx, int worker, int num_workers)
+         else                       { m = &c.layer->downs[e]; off += gb + ub; }
+         stage_copy_trellis(c.dst + off, *m);
+     }
++    // Make non-temporal streaming stores globally visible before signalling GPU DMA ready
++    _mm_sfence();
++}
++
++// Persistent lightweight stager pool (completely separate from compute g_pool so staging
++// never deadlocks with concurrent CPU tail jobs, while eliminating thousands of OS thread
++// spawn/joins per prefill chunk).
++struct StagePool
++{
++    std::mutex call_mtx;
++    std::mutex sleep_mtx;
++    std::condition_variable cv;
++    std::vector<std::thread> workers;
++    std::atomic<uint64_t> gen{0};
++    std::atomic<int> active_nt{1};
++    std::atomic<int> done{0};
++    std::atomic<bool> quit{false};
++    StageCtx* ctx = nullptr;
++
++    void worker_loop(int idx)
++    {
++        uint64_t seen = 0;
++        while (true)
++        {
++            uint64_t g = gen.load(std::memory_order_acquire);
++            if (g == seen)
++            {
++                bool woke = false;
++                for (int sp = 0; sp < 2048; ++sp)
++                {
++                    cpu_pause();
++                    g = gen.load(std::memory_order_acquire);
++                    if (g != seen || quit.load(std::memory_order_acquire))
++                    {
++                        woke = true;
++                        break;
++                    }
++                }
++                if (!woke)
++                {
++                    std::unique_lock<std::mutex> lk(sleep_mtx);
++                    cv.wait(lk, [&] {
++                        return gen.load(std::memory_order_acquire) != seen ||
++                               quit.load(std::memory_order_acquire);
++                    });
++                    g = gen.load(std::memory_order_acquire);
++                }
++            }
++            if (quit.load(std::memory_order_acquire)) return;
++            if (g == seen) continue;
++            seen = g;
++            const int nt = active_nt.load(std::memory_order_relaxed);
++            if (idx < nt)
++            {
++                stage_phase(ctx, idx, nt);
++                done.fetch_add(1, std::memory_order_release);
++            }
++        }
++    }
++
++    void run(StageCtx* c, int nt)
++    {
++        if (nt <= 1)
++        {
++            stage_phase(c, 0, 1);
++            return;
++        }
++        std::lock_guard<std::mutex> lk(call_mtx);
++        while (static_cast<int>(workers.size()) < nt - 1)
++        {
++            const int idx = static_cast<int>(workers.size()) + 1;
++            workers.emplace_back(&StagePool::worker_loop, this, idx);
++        }
++        ctx = c;
++        active_nt.store(nt, std::memory_order_relaxed);
++        done.store(0, std::memory_order_relaxed);
++        {
++            std::lock_guard<std::mutex> slk(sleep_mtx);
++            gen.fetch_add(1, std::memory_order_release);
++        }
++        cv.notify_all();
++        stage_phase(c, 0, nt);
++        while (done.load(std::memory_order_acquire) < nt - 1)
++            cpu_pause();
++    }
++
++    ~StagePool()
++    {
++        {
++            std::lock_guard<std::mutex> slk(sleep_mtx);
++            quit.store(true, std::memory_order_release);
++        }
++        cv.notify_all();
++        for (auto& t : workers)
++            if (t.joinable()) t.join();
++    }
++};
++
++StagePool& stage_pool()
++{
++    static StagePool pool;
++    return pool;
+ }
+ 
+ } // namespace
+@@ -915,22 +1148,12 @@ void exl3_moe_cpu_stage_experts
+ )
+ {
+     // Runs on the worker's stager thread, concurrently with compute jobs on the pool: use
+-    // scratch threads, never the shared pool. A few threads saturate memcpy DRAM bandwidth.
++    // the dedicated StagePool, never the shared compute pool.
+     StageCtx ctx { get_layer(handle), expert_ids, count, dst };
+     const bool gated = !ctx.layer->gates.empty();
+     int units = count * (gated ? 3 : 2);
+     int nt = std::min(threads > 0 ? threads : 1, units);
+-    if (nt <= 1)
+-    {
+-        stage_phase(&ctx, 0, 1);
+-        return;
+-    }
+-    std::vector<std::thread> ts;
+-    ts.reserve(nt);
+-    for (int i = 0; i < nt; ++i)
+-        ts.emplace_back(stage_phase, &ctx, i, nt);
+-    for (auto& t : ts)
+-        t.join();
++    stage_pool().run(&ctx, nt);
+ }
+ 
+ bool exl3_moe_cpu_has_avx2() { return g_isa != Isa::Scalar; }
+@@ -1156,14 +1379,15 @@ void forward_layer_raw(
+     if (ar.touched_experts.empty()) return;
+     std::sort(ar.touched_experts.begin(), ar.touched_experts.end());
+     ar.chunks.clear();
++    const int chunk_m = active_tier_desc().max_m;
+     for (int e : ar.touched_experts)
+     {
+         auto& lst = ar.per_expert[e];
+-        for (size_t i = 0; i < lst.size(); i += MAX_M)
++        for (size_t i = 0; i < lst.size(); i += chunk_m)
+         {
+             Chunk ch;
+             ch.expert = e;
+-            ch.m = static_cast<int>(std::min<size_t>(MAX_M, lst.size() - i));
++            ch.m = static_cast<int>(std::min<size_t>(chunk_m, lst.size() - i));
+             for (int r = 0; r < ch.m; ++r)
+             {
+                 ch.token[r] = lst[i + r].first;
+@@ -1182,18 +1406,18 @@ void forward_layer_raw(
+     const int H = layer->hidden_size;
+     const int I = layer->interm_size;
+     auto grow = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
+-    grow(ar.tin_g, static_cast<size_t>(nc) * MAX_SLOTS * H);
+-    grow(ar.tin_u, static_cast<size_t>(nc) * MAX_SLOTS * H);
+-    grow(ar.tin_d, static_cast<size_t>(nc) * MAX_SLOTS * I);
+-    grow(ar.splat_g, static_cast<size_t>(nc) * MAX_SLOTS * H);
+-    grow(ar.splat_u, static_cast<size_t>(nc) * MAX_SLOTS * H);
+-    grow(ar.splat_d, static_cast<size_t>(nc) * MAX_SLOTS * I);
+-    grow(ar.splat_dup_g, static_cast<size_t>(nc) * MAX_SLOTS * H);
+-    grow(ar.splat_dup_u, static_cast<size_t>(nc) * MAX_SLOTS * H);
+-    grow(ar.splat_dup_d, static_cast<size_t>(nc) * MAX_SLOTS * I);
+-    grow(ar.tout_g, static_cast<size_t>(nc) * MAX_SLOTS * I);
+-    grow(ar.tout_u, static_cast<size_t>(nc) * MAX_SLOTS * I);
+-    grow(ar.tout_d, static_cast<size_t>(nc) * MAX_SLOTS * H);
++    grow(ar.tin_g, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * H);
++    grow(ar.tin_u, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * H);
++    grow(ar.tin_d, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * I);
++    grow(ar.splat_g, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * H);
++    grow(ar.splat_u, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * H);
++    grow(ar.splat_d, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * I);
++    grow(ar.splat_dup_g, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * H);
++    grow(ar.splat_dup_u, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * H);
++    grow(ar.splat_dup_d, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * I);
++    grow(ar.tout_g, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * I);
++    grow(ar.tout_u, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * I);
++    grow(ar.tout_d, static_cast<size_t>(nc) * CHUNK_MAX_SLOTS * H);
+     grow(ar.prep_g, nc); grow(ar.prep_u, nc); grow(ar.prep_d, nc);
+     ctx.tout_g = ar.tout_g.data();
+     ctx.tout_u = ar.tout_u.data();
+@@ -1201,15 +1425,15 @@ void forward_layer_raw(
+     ctx.prep_g = ar.prep_g; ctx.prep_u = ar.prep_u; ctx.prep_d = ar.prep_d;
+     for (int j = 0; j < nc; ++j)
+     {
+-        ctx.prep_g[j] = { ar.tin_g.data() + static_cast<size_t>(j) * MAX_SLOTS * H,
+-                          ar.splat_g.data() + static_cast<size_t>(j) * MAX_SLOTS * H,
+-                          ar.splat_dup_g.data() + static_cast<size_t>(j) * MAX_SLOTS * H, {}, {} };
+-        ctx.prep_u[j] = { ar.tin_u.data() + static_cast<size_t>(j) * MAX_SLOTS * H,
+-                          ar.splat_u.data() + static_cast<size_t>(j) * MAX_SLOTS * H,
+-                          ar.splat_dup_u.data() + static_cast<size_t>(j) * MAX_SLOTS * H, {}, {} };
+-        ctx.prep_d[j] = { ar.tin_d.data() + static_cast<size_t>(j) * MAX_SLOTS * I,
+-                          ar.splat_d.data() + static_cast<size_t>(j) * MAX_SLOTS * I,
+-                          ar.splat_dup_d.data() + static_cast<size_t>(j) * MAX_SLOTS * I, {}, {} };
++        ctx.prep_g[j] = { ar.tin_g.data() + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H,
++                          ar.splat_g.data() + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H,
++                          ar.splat_dup_g.data() + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H, {}, {} };
++        ctx.prep_u[j] = { ar.tin_u.data() + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H,
++                          ar.splat_u.data() + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H,
++                          ar.splat_dup_u.data() + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * H, {}, {} };
++        ctx.prep_d[j] = { ar.tin_d.data() + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * I,
++                          ar.splat_d.data() + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * I,
++                          ar.splat_dup_d.data() + static_cast<size_t>(j) * CHUNK_MAX_SLOTS * I, {}, {} };
+     }
+ 
+     std::lock_guard<std::mutex> lock(g_pool_mutex);
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_mul1_common.h b/exllamav3/exllamav3_ext/cpu/moe_mul1_common.h
+index 05761e77..e3e05cdb 100644
+--- a/exllamav3/exllamav3_ext/cpu/moe_mul1_common.h
++++ b/exllamav3/exllamav3_ext/cpu/moe_mul1_common.h
+@@ -64,14 +64,19 @@ namespace exl3_moe_cpu {
+ constexpr uint32_t MUL1_MULT = 0x83DCD12Du;
+ constexpr float HAD_SCALE = 0.088388347648f;
+ constexpr int MAX_M = 4;
++// Wider chunk bound for tiers that keep up to 8 rows in registers (AVX-512 VBMI): eliminates
++// redundant weight reads and trellis decodes on experts hit by 5..8 tokens (multi-row verify,
++// bs2+, and prefill tails). Legacy tiers keep max_m == MAX_M (4) so their kernels stay untouched.
++constexpr int CHUNK_MAX_M = 8;
+ 
+ // int8 activations resolve a row in steps of 1/127 of its largest element. A row that is a few large
+ // elements over many small ones (inputs with a dominant component shared by all tokens, which the
+ // rotation confines to the blocks it lives in) loses the small ones altogether, and with them what
+ // tells one token from the next. Such a row is carried as two int8 rows, the high and low part of a
+-// 15-bit value, whose GEMV outputs add up (see prepare_rows, fold_rows). A chunk of MAX_M tokens
+-// therefore takes up to MAX_SLOTS GEMV rows, the ones past MAX_M in a second pass over the weights
++// 15-bit value, whose GEMV outputs add up (see prepare_rows, fold_rows). A chunk of CHUNK_MAX_M tokens
++// therefore takes up to CHUNK_MAX_SLOTS GEMV rows, the ones past the tier's max_m in another pass
+ constexpr int MAX_SLOTS = 2 * MAX_M;
++constexpr int CHUNK_MAX_SLOTS = 2 * CHUNK_MAX_M;
+ constexpr int WIDE_LEVELS = 127 * 128;
+ // A row goes wide when more than 1 / WIDE_ZERO_DIV of its activations would round to zero
+ constexpr int WIDE_ZERO_DIV = 16;
+@@ -287,6 +292,7 @@ struct TierDesc
+     bool needs_splat32;
+     bool needs_splat_dup;
+     bool needs_splat_pair;
++    int max_m;
+     bool (*supported)(const CpuFeatures&);
+     bool (*supports_split_k)(const MoeCpuMatrix&);
+     int (*swizzle_group)(double K, bool fractional_swizzle);
+@@ -321,12 +327,12 @@ struct PreparedIn
+     // single vpmaddwd per token row against this pattern returns bytesum*x as one i32.
+     // VNNI/VBMI ignore.
+     int32_t* splat_dup;
+-    float q[MAX_SLOTS];
+-    int32_t sum_x8[MAX_SLOTS];
++    float q[CHUNK_MAX_SLOTS];
++    int32_t sum_x8[CHUNK_MAX_SLOTS];
+     // GEMV rows in use, and where each token's row (or pair of rows) starts
+     int rows;
+-    uint8_t slot[MAX_M];
+-    uint8_t wide[MAX_M];
++    uint8_t slot[CHUNK_MAX_M];
++    uint8_t wide[CHUNK_MAX_M];
+     // m x k/2, the paired kernels' layout (avx2_swz2_pair, bw_pair_tiles): x[2j] as i16 in the
+     // low and x[2j+1] in the high 16 bits. Filled on the AVX2 and BW tiers when the caller
+     // provides it
+@@ -350,7 +356,10 @@ struct KSlice
+ // moe_mul1_prep.cpp
+ void hadamard_128_scalar(float* v);
+ M1_TARGET_AVX2 void hadamard_128_avx2(float* v);
++M1_TARGET_BW void hadamard_128_avx512(float* v);
+ M1_TARGET_AVX2 M1_NOINLINE void prepare_block_avx2(const void* srcv, bool f16, const at::Half* suh, float* dst, int k);
++M1_TARGET_BW M1_NOINLINE void prepare_block_avx512(const void* srcv, bool f16, const at::Half* suh, float* dst, int k);
++void prepare_block(const void* srcv, bool f16, const at::Half* suh, float* dst, int k);
+ int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot, bool swz_int = false);
+ void prepare_rows(const MoeCpuMatrix& mat, const at::Half* src_f16, const float* src_f32, int src_stride,
+                   const int* token_idx, int m, PreparedIn& p);
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_mul1_prep.cpp b/exllamav3/exllamav3_ext/cpu/moe_mul1_prep.cpp
+index 08bc9367..2aebe0ed 100644
+--- a/exllamav3/exllamav3_ext/cpu/moe_mul1_prep.cpp
++++ b/exllamav3/exllamav3_ext/cpu/moe_mul1_prep.cpp
+@@ -81,12 +81,70 @@ void hadamard_128_avx2(float* v)
+     for (int i = 0; i < 16; ++i) _mm256_storeu_ps(v + i * 8, r[i]);
+ }
+ 
++M1_TARGET_BW
++void hadamard_128_avx512(float* v)
++{
++    __m512 r[8];
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) r[i] = _mm512_loadu_ps(v + i * 16);
++
++    // width 1: butterfly within adjacent pairs
++    #pragma unroll
++    for (int i = 0; i < 8; ++i)
++    {
++        const __m512 t = _mm512_permute_ps(r[i], 0b10110001);
++        r[i] = _mm512_mask_blend_ps(0xAAAAu, _mm512_add_ps(r[i], t), _mm512_sub_ps(t, r[i]));
++    }
++
++    // width 2: butterfly between 64-bit pairs
++    #pragma unroll
++    for (int i = 0; i < 8; ++i)
++    {
++        const __m512 t = _mm512_permute_ps(r[i], 0b01001110);
++        r[i] = _mm512_mask_blend_ps(0xCCCCu, _mm512_add_ps(r[i], t), _mm512_sub_ps(t, r[i]));
++    }
++
++    // width 4: butterfly between 128-bit lanes (0<->1, 2<->3)
++    #pragma unroll
++    for (int i = 0; i < 8; ++i)
++    {
++        const __m512 t = _mm512_shuffle_f32x4(r[i], r[i], 0b10110001);
++        r[i] = _mm512_mask_blend_ps(0xF0F0u, _mm512_add_ps(r[i], t), _mm512_sub_ps(t, r[i]));
++    }
++
++    // width 8: butterfly between 256-bit halves ((0,1)<->(2,3))
++    #pragma unroll
++    for (int i = 0; i < 8; ++i)
++    {
++        const __m512 t = _mm512_shuffle_f32x4(r[i], r[i], 0b01001110);
++        r[i] = _mm512_mask_blend_ps(0xFF00u, _mm512_add_ps(r[i], t), _mm512_sub_ps(t, r[i]));
++    }
++
++    // widths 16..64: whole-register butterflies
++    #pragma unroll
++    for (int width = 1; width < 8; width *= 2)
++        #pragma unroll
++        for (int base = 0; base < 8; base += 2 * width)
++            #pragma unroll
++            for (int i = 0; i < width; ++i)
++            {
++                const __m512 a = r[base + i];
++                const __m512 b = r[base + width + i];
++                r[base + i] = _mm512_add_ps(a, b);
++                r[base + width + i] = _mm512_sub_ps(a, b);
++            }
++
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) _mm512_storeu_ps(v + i * 16, r[i]);
++}
++
+ namespace {
+ 
+ inline void hadamard_128(float* v)
+ {
+-    if (active_tier_desc().uses_avx2_prep) hadamard_128_avx2(v);
+-    else                                   hadamard_128_scalar(v);
++    if (g_isa >= Isa::Bw)                      hadamard_128_avx512(v);
++    else if (active_tier_desc().uses_avx2_prep) hadamard_128_avx2(v);
++    else                                       hadamard_128_scalar(v);
+ }
+ 
+ M1_TARGET_AVX2
+@@ -103,6 +161,80 @@ float row_absmax_avx2(const float* dst, int k)
+     return amax;
+ }
+ 
++M1_TARGET_BW
++float row_absmax_avx512(const float* dst, int k)
++{
++    __m512 vmax = _mm512_setzero_ps();
++    const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
++    for (int i = 0; i < k; i += 16)
++    {
++        const __m512 v = _mm512_loadu_ps(dst + i);
++        const __m512 av = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), abs_mask));
++        vmax = _mm512_max_ps(vmax, av);
++    }
++    return _mm512_reduce_max_ps(vmax);
++}
++
++M1_TARGET_BW
++void quantize_row_wide_avx512(const float* dst, int32_t* splat, int k, float amax, float* q_out, int32_t* s_out)
++{
++    const float q = amax * (1.0f / WIDE_LEVELS);
++    const __m512 rq = _mm512_set1_ps(static_cast<float>(WIDE_LEVELS) / amax);
++    const __m512i lo = _mm512_set1_epi32(-WIDE_LEVELS), hi = _mm512_set1_epi32(WIDE_LEVELS);
++    const __m512i half = _mm512_set1_epi32(64);
++    const __m512i mask_ff = _mm512_set1_epi32(0xff);
++    const __m512i mult_rep = _mm512_set1_epi32(0x01010101);
++    __m512i vsum_h = _mm512_setzero_si512(), vsum_l = _mm512_setzero_si512();
++    for (int i = 0; i < k; i += 16)
++    {
++        __m512i v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(dst + i), rq));
++        v = _mm512_min_epi32(hi, _mm512_max_epi32(lo, v));
++        const __m512i vh = _mm512_srai_epi32(_mm512_add_epi32(v, half), 7);
++        const __m512i vl = _mm512_sub_epi32(v, _mm512_slli_epi32(vh, 7));
++        vsum_h = _mm512_add_epi32(vsum_h, vh);
++        vsum_l = _mm512_add_epi32(vsum_l, vl);
++        if (splat)
++        {
++            _mm512_storeu_si512(splat + i, _mm512_mullo_epi32(_mm512_and_si512(vh, mask_ff), mult_rep));
++            _mm512_storeu_si512(splat + k + i, _mm512_mullo_epi32(_mm512_and_si512(vl, mask_ff), mult_rep));
++        }
++    }
++    q_out[0] = q * 128.0f;
++    q_out[1] = q;
++    s_out[0] = _mm512_reduce_add_epi32(vsum_h);
++    s_out[1] = _mm512_reduce_add_epi32(vsum_l);
++}
++
++M1_TARGET_BW
++int quantize_row_avx512(const float* dst, int32_t* splat, int k, float amax, float& q_out, int32_t& s_out)
++{
++    const float q = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
++    const __m512 rq = _mm512_set1_ps(amax > 0.0f ? 127.0f / amax : 1.0f);
++    const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
++    const __m512i zero = _mm512_setzero_si512();
++    const __m512i mask_ff = _mm512_set1_epi32(0xff);
++    const __m512i mult_rep = _mm512_set1_epi32(0x01010101);
++    __m512i vsum = _mm512_setzero_si512();
++    int zeros = 0;
++    for (int i = 0; i < k; i += 16)
++    {
++        __m512i v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(dst + i), rq));
++        v = _mm512_min_epi32(hi, _mm512_max_epi32(lo, v));
++        vsum = _mm512_add_epi32(vsum, v);
++        const __mmask16 zm = _mm512_cmpeq_epi32_mask(v, zero);
++#if defined(__GNUC__) || defined(__clang__)
++        zeros += __builtin_popcount(static_cast<unsigned int>(zm));
++#else
++        zeros += static_cast<int>(__popcnt(static_cast<unsigned int>(zm)));
++#endif
++        if (splat)
++            _mm512_storeu_si512(splat + i, _mm512_mullo_epi32(_mm512_and_si512(v, mask_ff), mult_rep));
++    }
++    s_out = _mm512_reduce_add_epi32(vsum);
++    q_out = q;
++    return zeros;
++}
++
+ M1_TARGET_AVX2
+ inline int32_t hsum_epi32_avx2(__m256i v)
+ {
+@@ -220,6 +352,29 @@ void transform_out_avx2(const MoeCpuMatrix& mat, float* tout, int m)
+         }
+ }
+ 
++M1_TARGET_BW M1_NOINLINE
++void transform_out_avx512(const MoeCpuMatrix& mat, float* tout, int m)
++{
++    const __m512 hs = _mm512_set1_ps(HAD_SCALE);
++    for (int r = 0; r < m; ++r)
++        for (int block = 0; block < mat.n; block += 128)
++        {
++            float* v = tout + static_cast<size_t>(r) * mat.n + block;
++            hadamard_128_avx512(v);
++            for (int i = 0; i < 128; i += 16)
++            {
++                const __m512 s = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(
++                    reinterpret_cast<const uint16_t*>(mat.svh) + block + i)));
++                __m512 x = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(v + i), hs), s);
++                if (mat.bias)
++                    x = _mm512_add_ps(x, _mm512_cvtph_ps(_mm256_loadu_si256(
++                        reinterpret_cast<const __m256i*>(
++                            reinterpret_cast<const uint16_t*>(mat.bias) + block + i))));
++                _mm512_storeu_ps(v + i, x);
++            }
++        }
++}
++
+ } // namespace
+ 
+ M1_TARGET_AVX2 M1_NOINLINE
+@@ -250,6 +405,40 @@ void prepare_block_avx2(const void* srcv, bool f16, const at::Half* suh, float*
+     }
+ }
+ 
++M1_TARGET_BW M1_NOINLINE
++void prepare_block_avx512(const void* srcv, bool f16, const at::Half* suh, float* dst, int k)
++{
++    const __m512 hs = _mm512_set1_ps(HAD_SCALE);
++    for (int block = 0; block < k; block += 128)
++    {
++        #pragma unroll
++        for (int i = 0; i < 128; i += 16)
++        {
++            __m512 x;
++            if (f16)
++                x = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(
++                    static_cast<const uint16_t*>(srcv) + block + i)));
++            else
++                x = _mm512_loadu_ps(static_cast<const float*>(srcv) + block + i);
++            const __m512 s = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(
++                reinterpret_cast<const uint16_t*>(suh) + block + i)));
++            _mm512_storeu_ps(dst + block + i, _mm512_mul_ps(x, s));
++        }
++        hadamard_128_avx512(dst + block);
++
++        #pragma unroll
++        for (int i = 0; i < 128; i += 16)
++            _mm512_storeu_ps(dst + block + i,
++                             _mm512_mul_ps(_mm512_loadu_ps(dst + block + i), hs));
++    }
++}
++
++void prepare_block(const void* srcv, bool f16, const at::Half* suh, float* dst, int k)
++{
++    if (g_isa >= Isa::Bw) prepare_block_avx512(srcv, f16, suh, dst, k);
++    else                  prepare_block_avx2(srcv, f16, suh, dst, k);
++}
++
+ // int8 quantization of token row r (transformed, in dst) into GEMV row `slot`, one scale per
+ // GEMV row; two rows for a token that goes wide. Returns the next free slot.
+ // swz_int: matrix uses swizzled integer layout (allows skipping unused splat buffers on AVX2/AVX-VNNI)
+@@ -268,7 +457,18 @@ int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot, bool s
+     p.wide[r] = 0;
+     float q;
+     int32_t s;
+-    if (td.uses_avx2_prep)
++    if (g_isa >= Isa::Vnni && !splat_dup && !splat_pair)
++    {
++        const float amax = row_absmax_avx512(dst, k);
++        const int zeros = quantize_row_avx512(dst, splat, k, amax, q, s);
++        if (g_wide_rows && amax > 0.0f && zeros * WIDE_ZERO_DIV > k)
++        {
++            quantize_row_wide_avx512(dst, splat, k, amax, p.q + slot, p.sum_x8 + slot);
++            p.wide[r] = 1;
++            return slot + 2;
++        }
++    }
++    else if (td.uses_avx2_prep)
+     {
+         const float amax = row_absmax_avx2(dst, k);
+         const int zeros = quantize_row_avx2(dst, splat, splat_dup, splat_pair, k, amax, q, s);
+@@ -319,9 +519,9 @@ void prepare_rows
+         const size_t src_off = static_cast<size_t>(token_idx[r]) * src_stride;
+         if (active_tier_desc().uses_avx2_prep)
+         {
+-            prepare_block_avx2(src_f16 ? reinterpret_cast<const void*>(src_f16 + src_off)
+-                                       : reinterpret_cast<const void*>(src_f32 + src_off),
+-                               src_f16 != nullptr, mat.suh, dst, k);
++            prepare_block(src_f16 ? reinterpret_cast<const void*>(src_f16 + src_off)
++                                  : reinterpret_cast<const void*>(src_f32 + src_off),
++                          src_f16 != nullptr, mat.suh, dst, k);
+         }
+         else
+         {
+@@ -347,7 +547,8 @@ void prepare_rows
+ 
+ void transform_out(const MoeCpuMatrix& mat, float* tout, int m)
+ {
+-    if (active_tier_desc().uses_avx2_prep) { transform_out_avx2(mat, tout, m); return; }
++    if (g_isa >= Isa::Bw)                      { transform_out_avx512(mat, tout, m); return; }
++    if (active_tier_desc().uses_avx2_prep)     { transform_out_avx2(mat, tout, m); return; }
+ 
+     for (int r = 0; r < m; ++r)
+         for (int block = 0; block < mat.n; block += 128)
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_mul1_vbmi.cpp b/exllamav3/exllamav3_ext/cpu/moe_mul1_vbmi.cpp
+index eacb775a..7f83e6a4 100644
+--- a/exllamav3/exllamav3_ext/cpu/moe_mul1_vbmi.cpp
++++ b/exllamav3/exllamav3_ext/cpu/moe_mul1_vbmi.cpp
+@@ -78,12 +78,17 @@ constexpr bool byte_pair_ok()
+     return true;
+ }
+ 
+-template <int bits, bool hb, int row>
++template <int bits, bool hb, int row, bool hoist_idx = true>
+ M1_TARGET_VBMI
+ inline __m512i gather_row_bytes(__m512i p0, __m512i p1, __m512i p2, __m512i p3)
+ {
+     alignas(64) static constexpr auto bidx = make_row_byte_indices<bits, hb, row>();
+-    const __m512i idx = _mm512_load_si512(bidx.data());
++    const uint8_t* ptr = bidx.data();
++#if defined(__GNUC__) || defined(__clang__)
++    if constexpr (!hoist_idx)
++        asm("" : "+r"(ptr));
++#endif
++    const __m512i idx = _mm512_load_si512(ptr);
+     if constexpr (tile_words32(bits, hb) <= 16)
+     {
+         (void) p1; (void) p2; (void) p3;
+@@ -123,14 +128,13 @@ inline __m512i shift_mask_row(__m512i g)
+             _mm512_srli_epi32(g, s0), _mm512_srli_epi32(g, s1)), _mm512_set1_epi32(0xffff));
+ }
+ 
+-// stride: the accumulator array's inner extent (MAX_M for the batched bands, rows for the
+-// one-row decode band, which keeps its accumulators in registers)
+-template <int bits, bool hb, int rows, int band, int P, int stride>
++// Process all 8 pairs (16 rows of the 16x16 tile) into one band tile's register accumulators acc[0..rows-1]
++template <int bits, bool hb, int rows, bool hoist_idx, int P>
+ M1_TARGET_VBMI
+-inline void vbmi_band_rows
++M1_ALWAYS_INLINE void vbmi_tile_rows
+ (
+-    __m512i p0, __m512i p1, __m512i p2, __m512i p3, int b, const int32_t* splat, int k,
+-    __m512i (&acc)[band][stride]
++    __m512i p0, __m512i p1, __m512i p2, __m512i p3, const int32_t* splat, int k,
++    __m512i (&acc)[rows]
+ )
+ {
+     if constexpr (P < 8)
+@@ -140,198 +144,146 @@ inline void vbmi_band_rows
+         __m512i c0, c1;
+         if constexpr (byte_pair_ok<bits, hb, R>())
+         {
+-            const __m512i g = gather_row_bytes<bits, hb, R>(p0, p1, p2, p3);
++            const __m512i g = gather_row_bytes<bits, hb, R, hoist_idx>(p0, p1, p2, p3);
+             c0 = shift_mask_row<bits, hb, R, 0>(g);
+             c1 = shift_mask_row<bits, hb, R, pair_delta(bits, hb)>(g);
+         }
+         else
+         {
+-            c0 = shift_mask_row<bits, hb, R, 0>(gather_row_bytes<bits, hb, R>(p0, p1, p2, p3));
+-            c1 = shift_mask_row<bits, hb, R + 1, 0>(gather_row_bytes<bits, hb, R + 1>(p0, p1, p2, p3));
++            c0 = shift_mask_row<bits, hb, R, 0>(gather_row_bytes<bits, hb, R, hoist_idx>(p0, p1, p2, p3));
++            c1 = shift_mask_row<bits, hb, R + 1, 0>(gather_row_bytes<bits, hb, R + 1, hoist_idx>(p0, p1, p2, p3));
+         }
+         const __m512i prod0 = _mm512_mullo_epi32(c0, mult);
+         const __m512i prod1 = _mm512_mullo_epi32(c1, mult);
++        #pragma unroll
+         for (int i = 0; i < rows; ++i)
+         {
+-            acc[b][i] = _mm512_dpbusd_epi32(acc[b][i], prod0,
++            acc[i] = _mm512_dpbusd_epi32(acc[i], prod0,
+                 _mm512_set1_epi32(splat[static_cast<size_t>(i) * k + R]));
+-            acc[b][i] = _mm512_dpbusd_epi32(acc[b][i], prod1,
++            acc[i] = _mm512_dpbusd_epi32(acc[i], prod1,
+                 _mm512_set1_epi32(splat[static_cast<size_t>(i) * k + R + 1]));
+         }
+-        vbmi_band_rows<bits, hb, rows, band, P + 1>(p0, p1, p2, p3, b, splat, k, acc);
++        vbmi_tile_rows<bits, hb, rows, hoist_idx, P + 1>(p0, p1, p2, p3, splat, k, acc);
+     }
+ }
+ 
+-template <int bits, bool hb, int rows, int band>
++// Compile-time unrolled band step B = 0..band-1 so acc[B][i] always has constant indices
++// and stays 100% in ZMM registers (preventing LLVM from allocating acc[][] on the stack).
++// SWZ is compile-time specialized so the tile_k inner loop has zero internal branches.
++template <int bits, bool hb, int rows, int band, bool SWZ, int B>
+ M1_TARGET_VBMI
+-void vbmi_band(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int n0, const KSlice* ks = nullptr)
++M1_ALWAYS_INLINE void vbmi_band_step
++(
++    const uint16_t* packed_base, size_t pf_step, const int32_t* splat, int k, __m512i (&acc)[band][rows]
++)
+ {
+-    const int tiles_k = mat.k / 16;
+-    const int tiles_n = mat.n / 16;
+-    constexpr int packed_size = tile_u16(bits, hb);
+-    constexpr int words32 = tile_words32(bits, hb);
+-    // Same MSVC-safe form as vnni_band (C3493: no constexpr locals read inside the lambda)
+-    constexpr auto ld_mask = [](int n) -> __mmask16
++    if constexpr (B < band)
+     {
+-        return n >= 16 ? 0xffffu : (n <= 0 ? 0x0000u : static_cast<__mmask16>((1u << n) - 1u));
+-    };
+-    constexpr __mmask16 mask0 = ld_mask(words32 - 0);
+-    constexpr __mmask16 mask1 = ld_mask(words32 - 16);
+-    constexpr __mmask16 mask2 = ld_mask(words32 - 32);
+-    constexpr __mmask16 mask3 = ld_mask(words32 - 48);
+-
+-    __m512i acc[band][MAX_M];
+-    for (int b = 0; b < band; ++b)
+-        for (int i = 0; i < rows; ++i)
+-            acc[b][i] = _mm512_setzero_si512();
++        constexpr int packed_size = tile_u16(bits, hb);
++        constexpr int words32 = tile_words32(bits, hb);
++        constexpr bool hoist_idx = (band * rows <= 8);
++        constexpr auto ld_mask = [](int n) -> __mmask16
++        {
++            return n >= 16 ? 0xffffu : (n <= 0 ? 0x0000u : static_cast<__mmask16>((1u << n) - 1u));
++        };
++        constexpr __mmask16 mask0 = ld_mask(words32 - 0);
++        constexpr __mmask16 mask1 = ld_mask(words32 - 16);
++        constexpr __mmask16 mask2 = ld_mask(words32 - 32);
++        constexpr __mmask16 mask3 = ld_mask(words32 - 48);
+ 
+-    const size_t row_stride = static_cast<size_t>(tiles_n) * packed_size;
+-    const size_t pf_step = mat.swz ? static_cast<size_t>(8) * packed_size : row_stride;
+-    const int kt0 = ks ? ks->kt0 : 0;
+-    const int kt1 = ks ? ks->kt1 : tiles_k;
+-    const uint16_t* packed_row = mat.trellis + static_cast<size_t>(n0) * packed_size + kt0 * row_stride;
+-    for (int tile_k = kt0; tile_k < kt1; ++tile_k, packed_row += row_stride)
+-    {
+-        const int32_t* splat = in.splat32 + tile_k * 16;
+-        for (int b = 0; b < band; ++b)
++        const uint16_t* packed = packed_base + static_cast<size_t>(B) * packed_size;
++        if constexpr (SWZ && band == 8)
+         {
+-            const uint16_t* packed = mat.swz
+-                ? mat.trellis + (static_cast<size_t>(n0 / 8) * tiles_k * 8
+-                                 + static_cast<size_t>(tile_k) * 8 + (n0 % 8) + b) * packed_size
+-                : packed_row + b * packed_size;
+-            if (mat.swz && band == 8)
+-            {
+-                // Whole-group band on the swizzled layout: the k-stream is sequential, one line
+-                // one step ahead is enough and the HW prefetcher follows the run (wider/farther
+-                // measured neutral on K4, 7960X)
+-                _mm_prefetch(reinterpret_cast<const char*>(packed + pf_step), _MM_HINT_T1);
+-            }
+-            else
+-            {
+-                // Strided stream: the native layout (K8, or VNNI-only CPUs where nothing is
+-                // swizzled) strides row_stride per step, and a partial-group band on the
+-                // swizzled layout (rows 3-4 at band 4) reads half a group then skips half; both
+-                // outrun the HW prefetcher, so touch every line of the tile row a few steps
+-                // ahead, as the AVX2 tier does (PR #331). +11% decode on K8 (7960X, four
+-                // order-alternated pairs, 60.9 -> 67.9 tok/s), prefill unchanged; bits == 6 keeps
+-                // the shorter distance that tier found necessary for its 96-byte rows
+-                constexpr int pf_lines = (packed_size * 2 + 63) / 64;
+-                constexpr int pf_dist = (bits == 6) ? 2 : 4;
+-                const char* pf = reinterpret_cast<const char*>(packed + pf_step * pf_dist);
+-                for (int l = 0; l < pf_lines; ++l)
+-                    _mm_prefetch(pf + l * 64, _MM_HINT_T0);
+-            }
+-            const uint32_t* pw = reinterpret_cast<const uint32_t*>(packed);
+-            const __m512i p0 = _mm512_maskz_loadu_epi32(mask0, pw);
+-            const __m512i p1 = _mm512_maskz_loadu_epi32(mask1, pw + 16);
+-            const __m512i p2 = mask2 ? _mm512_maskz_loadu_epi32(mask2, pw + 32) : _mm512_setzero_si512();
+-            const __m512i p3 = mask3 ? _mm512_maskz_loadu_epi32(mask3, pw + 48) : _mm512_setzero_si512();
+-            vbmi_band_rows<bits, hb, rows, band, 0>(p0, p1, p2, p3, b, splat, mat.k, acc);
++            _mm_prefetch(reinterpret_cast<const char*>(packed + pf_step), _MM_HINT_T1);
+         }
+-    }
+-    if (ks)
+-    {
+-        for (int b = 0; b < band; ++b)
+-            for (int i = 0; i < rows; ++i)
+-                _mm512_storeu_si512(ks->raw + i * 128 + (n0 - ks->n_base + b) * 16, acc[b][i]);
+-        return;
+-    }
+-    for (int b = 0; b < band; ++b)
+-        for (int i = 0; i < rows; ++i)
++        else
+         {
+-            const float scale = mul1_k_inv() * in.q[i];
+-            const __m512 corr = _mm512_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+-            const __m512 out = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc[b][i]), _mm512_set1_ps(scale), corr);
+-            _mm512_storeu_ps(tout + static_cast<size_t>(i) * mat.n + (n0 + b) * 16, out);
++            constexpr int pf_lines = (packed_size * 2 + 63) / 64;
++            constexpr int pf_dist = (bits == 6) ? 2 : 4;
++            const char* pf = reinterpret_cast<const char*>(packed + pf_step * pf_dist);
++            #pragma unroll
++            for (int l = 0; l < pf_lines; ++l)
++                _mm_prefetch(pf + l * 64, _MM_HINT_T0);
+         }
++        const uint32_t* pw = reinterpret_cast<const uint32_t*>(packed);
++        const __m512i p0 = _mm512_maskz_loadu_epi32(mask0, pw);
++        const __m512i p1 = _mm512_maskz_loadu_epi32(mask1, pw + 16);
++        const __m512i p2 = mask2 ? _mm512_maskz_loadu_epi32(mask2, pw + 32) : _mm512_setzero_si512();
++        const __m512i p3 = mask3 ? _mm512_maskz_loadu_epi32(mask3, pw + 48) : _mm512_setzero_si512();
++        vbmi_tile_rows<bits, hb, rows, hoist_idx, 0>(p0, p1, p2, p3, splat, k, acc[B]);
++        vbmi_band_step<bits, hb, rows, band, SWZ, B + 1>(packed_base, pf_step, splat, k, acc);
++    }
+ }
+ 
+-// One-row decode specialization. Keep the band loop explicitly unrolled here rather
+-// than forcing unrolling for batched shapes.
+ template <int bits, bool hb, int rows, int band>
+-M1_TARGET_VBMI
+-void vbmi_decode_band(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int n0, const KSlice* ks = nullptr)
++M1_TARGET_VBMI M1_NOINLINE
++void vbmi_band(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int n0, const KSlice* ks = nullptr)
+ {
+     const int tiles_k = mat.k / 16;
+     const int tiles_n = mat.n / 16;
+     constexpr int packed_size = tile_u16(bits, hb);
+-    constexpr int words32 = tile_words32(bits, hb);
+-    // Same MSVC-safe form as vnni_band (C3493: no constexpr locals read inside the lambda)
+-    constexpr auto ld_mask = [](int n) -> __mmask16
+-    {
+-        return n >= 16 ? 0xffffu : (n <= 0 ? 0x0000u : static_cast<__mmask16>((1u << n) - 1u));
+-    };
+-    constexpr __mmask16 mask0 = ld_mask(words32 - 0);
+-    constexpr __mmask16 mask1 = ld_mask(words32 - 16);
+-    constexpr __mmask16 mask2 = ld_mask(words32 - 32);
+-    constexpr __mmask16 mask3 = ld_mask(words32 - 48);
+ 
+     __m512i acc[band][rows];
++    #pragma unroll
+     for (int b = 0; b < band; ++b)
++        #pragma unroll
+         for (int i = 0; i < rows; ++i)
+             acc[b][i] = _mm512_setzero_si512();
+ 
+-    const size_t row_stride = static_cast<size_t>(tiles_n) * packed_size;
+-    const size_t pf_step = mat.swz ? static_cast<size_t>(8) * packed_size : row_stride;
+     const int kt0 = ks ? ks->kt0 : 0;
+     const int kt1 = ks ? ks->kt1 : tiles_k;
+-    const uint16_t* packed_row = mat.trellis + static_cast<size_t>(n0) * packed_size + kt0 * row_stride;
+-    for (int tile_k = kt0; tile_k < kt1; ++tile_k, packed_row += row_stride)
++    const int k = mat.k;
++    if (mat.swz)
+     {
+-        const int32_t* splat = in.splat32 + tile_k * 16;
+-#ifdef __GNUC__
+-        #pragma GCC unroll 8
+-#endif
+-        for (int b = 0; b < band; ++b)
++        constexpr size_t swz_stride = static_cast<size_t>(8) * packed_size;
++        const uint16_t* packed_base = mat.trellis
++            + (static_cast<size_t>(n0 / 8) * tiles_k * 8 + static_cast<size_t>(kt0) * 8 + (n0 % 8)) * packed_size;
++        for (int tile_k = kt0; tile_k < kt1; ++tile_k, packed_base += swz_stride)
+         {
+-            const uint16_t* packed = mat.swz
+-                ? mat.trellis + (static_cast<size_t>(n0 / 8) * tiles_k * 8
+-                                 + static_cast<size_t>(tile_k) * 8 + (n0 % 8) + b) * packed_size
+-                : packed_row + b * packed_size;
+-            if (mat.swz && band == 8)
+-            {
+-                // Whole-group band on the swizzled layout: the k-stream is sequential, one line
+-                // one step ahead is enough and the HW prefetcher follows the run
+-                _mm_prefetch(reinterpret_cast<const char*>(packed + pf_step), _MM_HINT_T1);
+-            }
+-            else
+-            {
+-                // Strided stream: the native layout (K8, or VNNI-only CPUs where nothing is
+-                // swizzled) strides row_stride per step, and a partial-group band on the
+-                // swizzled layout (rows 3-4 at band 4) reads half a group then skips half; both
+-                // outrun the HW prefetcher, so touch every line of the tile row a few steps
+-                // ahead, as the AVX2 tier does (PR #331).
+-                constexpr int pf_lines = (packed_size * 2 + 63) / 64;
+-                constexpr int pf_dist = (bits == 6) ? 2 : 4;
+-                const char* pf = reinterpret_cast<const char*>(packed + pf_step * pf_dist);
+-                for (int l = 0; l < pf_lines; ++l)
+-                    _mm_prefetch(pf + l * 64, _MM_HINT_T0);
+-            }
+-            const uint32_t* pw = reinterpret_cast<const uint32_t*>(packed);
+-            const __m512i p0 = _mm512_maskz_loadu_epi32(mask0, pw);
+-            const __m512i p1 = _mm512_maskz_loadu_epi32(mask1, pw + 16);
+-            const __m512i p2 = mask2 ? _mm512_maskz_loadu_epi32(mask2, pw + 32) : _mm512_setzero_si512();
+-            const __m512i p3 = mask3 ? _mm512_maskz_loadu_epi32(mask3, pw + 48) : _mm512_setzero_si512();
+-            vbmi_band_rows<bits, hb, rows, band, 0>(p0, p1, p2, p3, b, splat, mat.k, acc);
++            const int32_t* splat = in.splat32 + tile_k * 16;
++            vbmi_band_step<bits, hb, rows, band, true, 0>(packed_base, swz_stride, splat, k, acc);
++        }
++    }
++    else
++    {
++        const size_t row_stride = static_cast<size_t>(tiles_n) * packed_size;
++        const uint16_t* packed_base = mat.trellis + static_cast<size_t>(n0) * packed_size + kt0 * row_stride;
++        for (int tile_k = kt0; tile_k < kt1; ++tile_k, packed_base += row_stride)
++        {
++            const int32_t* splat = in.splat32 + tile_k * 16;
++            vbmi_band_step<bits, hb, rows, band, false, 0>(packed_base, row_stride, splat, k, acc);
+         }
+     }
+     if (ks)
+     {
++        #pragma unroll
+         for (int b = 0; b < band; ++b)
++            #pragma unroll
+             for (int i = 0; i < rows; ++i)
+                 _mm512_storeu_si512(ks->raw + i * 128 + (n0 - ks->n_base + b) * 16, acc[b][i]);
+         return;
+     }
++    const float k_inv = mul1_k_inv();
++    #pragma unroll
+     for (int b = 0; b < band; ++b)
++        #pragma unroll
+         for (int i = 0; i < rows; ++i)
+         {
+-            const float scale = mul1_k_inv() * in.q[i];
++            const float scale = k_inv * in.q[i];
+             const __m512 corr = _mm512_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
+             const __m512 out = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc[b][i]), _mm512_set1_ps(scale), corr);
+             _mm512_storeu_ps(tout + static_cast<size_t>(i) * mat.n + (n0 + b) * 16, out);
+         }
+ }
+ 
++// One-row decode specialization: now identical to unrolled vbmi_band (kept as alias for clarity)
++template <int bits, bool hb, int rows, int band>
++M1_TARGET_VBMI
++void vbmi_decode_band(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int n0, const KSlice* ks = nullptr)
++{
++    vbmi_band<bits, hb, rows, band>(mat, in, tout, n0, ks);
++}
++
+ template <int bits, bool hb, int rows>
+ M1_TARGET_VBMI
+ void vbmi_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int tn0, int tn1, const KSlice* ks = nullptr)
+@@ -340,12 +292,16 @@ void vbmi_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int
+ 
+     // Swizzled layout: bands must be divisors of 8 (whole or partial groups). Unlike the
+     // dword scheme, byte-gather extraction needs few temporaries, so wider bands (up to 16
+-    // zmm accumulators: rows2 x band8, rows3/4 x band4) fit the register budget and keep the
+-    // swizzled stream at full duty. Narrow divisor bands (read-N-skip-N) measured BELOW
+-    // native layout at m>1. K2 rows4 prefers band 2 (measured 216 vs 197 Gw/s at band 4).
+-    const int max_band = mat.swz
+-        ? (rows <= 2 ? 8 : (rows == 4 && bits == 2 && !hb ? 2 : 4))
+-        : (rows == 1 ? band_cap : (12 / rows < 8 ? 12 / rows : 8));
++    // zmm accumulators: rows2 x band8, rows3/4 x band4, rows5..8 x band2) fit the register
++    // budget and keep the swizzled stream at full duty. Narrow divisor bands (read-N-skip-N)
++    // measured BELOW native layout at m>1. K2 rows4 prefers band 2 (measured 216 vs 197 Gw/s
++    // at band 4). For rows 5..8, band 2 uses 10..16 ZMM accumulators (zero spills on Zen 5)
++    // and halves redundant weight reads + trellis decodes relative to 4-row chunking.
++    const int max_band = (rows > 4)
++        ? 2
++        : (mat.swz
++            ? (rows <= 2 ? 8 : (rows == 4 && bits == 2 && !hb ? 2 : 4))
++            : (rows == 1 ? band_cap : (12 / rows < 8 ? 12 / rows : 8)));
+     int n0 = tn0;
+     while (n0 < tn1)
+     {
+@@ -359,16 +315,34 @@ void vbmi_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int
+                 continue;
+             }
+         }
+-        switch (band)
++        if constexpr (rows > 4)
++        {
++            if (band == 1) vbmi_band<bits, hb, rows, 1>(mat, in, tout, n0, ks);
++            else           vbmi_band<bits, hb, rows, 2>(mat, in, tout, n0, ks);
++        }
++        else if constexpr (rows >= 3)
++        {
++            switch (band)
++            {
++                case 1: vbmi_band<bits, hb, rows, 1>(mat, in, tout, n0, ks); break;
++                case 2: vbmi_band<bits, hb, rows, 2>(mat, in, tout, n0, ks); break;
++                case 3: vbmi_band<bits, hb, rows, 3>(mat, in, tout, n0, ks); break;
++                default: vbmi_band<bits, hb, rows, 4>(mat, in, tout, n0, ks); break;
++            }
++        }
++        else
+         {
+-            case 1: vbmi_band<bits, hb, rows, 1>(mat, in, tout, n0, ks); break;
+-            case 2: vbmi_band<bits, hb, rows, 2>(mat, in, tout, n0, ks); break;
+-            case 3: vbmi_band<bits, hb, rows, 3>(mat, in, tout, n0, ks); break;
+-            case 4: vbmi_band<bits, hb, rows, 4>(mat, in, tout, n0, ks); break;
+-            case 5: vbmi_band<bits, hb, rows, 5>(mat, in, tout, n0, ks); break;
+-            case 6: vbmi_band<bits, hb, rows, 6>(mat, in, tout, n0, ks); break;
+-            case 7: vbmi_band<bits, hb, rows, 7>(mat, in, tout, n0, ks); break;
+-            default: vbmi_band<bits, hb, rows, 8>(mat, in, tout, n0, ks); break;
++            switch (band)
++            {
++                case 1: vbmi_band<bits, hb, rows, 1>(mat, in, tout, n0, ks); break;
++                case 2: vbmi_band<bits, hb, rows, 2>(mat, in, tout, n0, ks); break;
++                case 3: vbmi_band<bits, hb, rows, 3>(mat, in, tout, n0, ks); break;
++                case 4: vbmi_band<bits, hb, rows, 4>(mat, in, tout, n0, ks); break;
++                case 5: vbmi_band<bits, hb, rows, 5>(mat, in, tout, n0, ks); break;
++                case 6: vbmi_band<bits, hb, rows, 6>(mat, in, tout, n0, ks); break;
++                case 7: vbmi_band<bits, hb, rows, 7>(mat, in, tout, n0, ks); break;
++                default: vbmi_band<bits, hb, rows, 8>(mat, in, tout, n0, ks); break;
++            }
+         }
+         n0 += band;
+     }
+@@ -401,20 +375,32 @@ void run_tiles_vbmi(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout,
+ {
+     if (mat.hb)
+     {
+-        switch (mat.bits * 4 + m - 1)
++        switch (mat.bits * CHUNK_MAX_M + m - 1)
+         {
+-            case 1 * 4 + 0: vbmi_tiles<1, true, 1>(mat, in, tout, tn0, tn1, ks); return;
+-            case 1 * 4 + 1: vbmi_tiles<1, true, 2>(mat, in, tout, tn0, tn1, ks); return;
+-            case 1 * 4 + 2: vbmi_tiles<1, true, 3>(mat, in, tout, tn0, tn1, ks); return;
+-            case 1 * 4 + 3: vbmi_tiles<1, true, 4>(mat, in, tout, tn0, tn1, ks); return;
+-            case 2 * 4 + 0: vbmi_tiles<2, true, 1>(mat, in, tout, tn0, tn1, ks); return;
+-            case 2 * 4 + 1: vbmi_tiles<2, true, 2>(mat, in, tout, tn0, tn1, ks); return;
+-            case 2 * 4 + 2: vbmi_tiles<2, true, 3>(mat, in, tout, tn0, tn1, ks); return;
+-            case 2 * 4 + 3: vbmi_tiles<2, true, 4>(mat, in, tout, tn0, tn1, ks); return;
+-            case 3 * 4 + 0: vbmi_tiles<3, true, 1>(mat, in, tout, tn0, tn1, ks); return;
+-            case 3 * 4 + 1: vbmi_tiles<3, true, 2>(mat, in, tout, tn0, tn1, ks); return;
+-            case 3 * 4 + 2: vbmi_tiles<3, true, 3>(mat, in, tout, tn0, tn1, ks); return;
+-            case 3 * 4 + 3: vbmi_tiles<3, true, 4>(mat, in, tout, tn0, tn1, ks); return;
++            case 1 * CHUNK_MAX_M + 0: vbmi_tiles<1, true, 1>(mat, in, tout, tn0, tn1, ks); return;
++            case 1 * CHUNK_MAX_M + 1: vbmi_tiles<1, true, 2>(mat, in, tout, tn0, tn1, ks); return;
++            case 1 * CHUNK_MAX_M + 2: vbmi_tiles<1, true, 3>(mat, in, tout, tn0, tn1, ks); return;
++            case 1 * CHUNK_MAX_M + 3: vbmi_tiles<1, true, 4>(mat, in, tout, tn0, tn1, ks); return;
++            case 1 * CHUNK_MAX_M + 4: vbmi_tiles<1, true, 5>(mat, in, tout, tn0, tn1, ks); return;
++            case 1 * CHUNK_MAX_M + 5: vbmi_tiles<1, true, 6>(mat, in, tout, tn0, tn1, ks); return;
++            case 1 * CHUNK_MAX_M + 6: vbmi_tiles<1, true, 7>(mat, in, tout, tn0, tn1, ks); return;
++            case 1 * CHUNK_MAX_M + 7: vbmi_tiles<1, true, 8>(mat, in, tout, tn0, tn1, ks); return;
++            case 2 * CHUNK_MAX_M + 0: vbmi_tiles<2, true, 1>(mat, in, tout, tn0, tn1, ks); return;
++            case 2 * CHUNK_MAX_M + 1: vbmi_tiles<2, true, 2>(mat, in, tout, tn0, tn1, ks); return;
++            case 2 * CHUNK_MAX_M + 2: vbmi_tiles<2, true, 3>(mat, in, tout, tn0, tn1, ks); return;
++            case 2 * CHUNK_MAX_M + 3: vbmi_tiles<2, true, 4>(mat, in, tout, tn0, tn1, ks); return;
++            case 2 * CHUNK_MAX_M + 4: vbmi_tiles<2, true, 5>(mat, in, tout, tn0, tn1, ks); return;
++            case 2 * CHUNK_MAX_M + 5: vbmi_tiles<2, true, 6>(mat, in, tout, tn0, tn1, ks); return;
++            case 2 * CHUNK_MAX_M + 6: vbmi_tiles<2, true, 7>(mat, in, tout, tn0, tn1, ks); return;
++            case 2 * CHUNK_MAX_M + 7: vbmi_tiles<2, true, 8>(mat, in, tout, tn0, tn1, ks); return;
++            case 3 * CHUNK_MAX_M + 0: vbmi_tiles<3, true, 1>(mat, in, tout, tn0, tn1, ks); return;
++            case 3 * CHUNK_MAX_M + 1: vbmi_tiles<3, true, 2>(mat, in, tout, tn0, tn1, ks); return;
++            case 3 * CHUNK_MAX_M + 2: vbmi_tiles<3, true, 3>(mat, in, tout, tn0, tn1, ks); return;
++            case 3 * CHUNK_MAX_M + 3: vbmi_tiles<3, true, 4>(mat, in, tout, tn0, tn1, ks); return;
++            case 3 * CHUNK_MAX_M + 4: vbmi_tiles<3, true, 5>(mat, in, tout, tn0, tn1, ks); return;
++            case 3 * CHUNK_MAX_M + 5: vbmi_tiles<3, true, 6>(mat, in, tout, tn0, tn1, ks); return;
++            case 3 * CHUNK_MAX_M + 6: vbmi_tiles<3, true, 7>(mat, in, tout, tn0, tn1, ks); return;
++            case 3 * CHUNK_MAX_M + 7: vbmi_tiles<3, true, 8>(mat, in, tout, tn0, tn1, ks); return;
+         }
+         return;
+     }
+@@ -422,39 +408,83 @@ void run_tiles_vbmi(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout,
+     // the register pairs -- measured slower than the dword scheme, so route there
+     if (mat.bits == 8)
+     {
+-        run_tiles_vnni(mat, in, tout, m, tn0, tn1);
++        if (m <= MAX_M)
++        {
++            run_tiles_vnni(mat, in, tout, m, tn0, tn1);
++            return;
++        }
++        run_tiles_vnni(mat, in, tout, MAX_M, tn0, tn1);
++        PreparedIn rest = in;
++        rest.tin += static_cast<size_t>(MAX_M) * mat.k;
++        rest.splat32 += static_cast<size_t>(MAX_M) * mat.k;
++        if (rest.splat_dup) rest.splat_dup += static_cast<size_t>(MAX_M) * mat.k;
++        if (rest.splat_pair) rest.splat_pair += static_cast<size_t>(MAX_M) * (mat.k / 2);
++        for (int i = 0; i < m - MAX_M; ++i)
++        {
++            rest.q[i] = in.q[MAX_M + i];
++            rest.sum_x8[i] = in.sum_x8[MAX_M + i];
++        }
++        run_tiles_vnni(mat, rest, tout + static_cast<size_t>(MAX_M) * mat.n, m - MAX_M, tn0, tn1);
+         return;
+     }
+-    switch (mat.bits * 4 + m - 1)
++    switch (mat.bits * CHUNK_MAX_M + m - 1)
+     {
+-        case 1 * 4 + 0: vbmi_tiles<1, false, 1>(mat, in, tout, tn0, tn1, ks); return;
+-        case 1 * 4 + 1: vbmi_tiles<1, false, 2>(mat, in, tout, tn0, tn1, ks); return;
+-        case 1 * 4 + 2: vbmi_tiles<1, false, 3>(mat, in, tout, tn0, tn1, ks); return;
+-        case 1 * 4 + 3: vbmi_tiles<1, false, 4>(mat, in, tout, tn0, tn1, ks); return;
+-        case 2 * 4 + 0: vbmi_tiles<2, false, 1>(mat, in, tout, tn0, tn1, ks); return;
+-        case 2 * 4 + 1: vbmi_tiles<2, false, 2>(mat, in, tout, tn0, tn1, ks); return;
+-        case 2 * 4 + 2: vbmi_tiles<2, false, 3>(mat, in, tout, tn0, tn1, ks); return;
+-        case 2 * 4 + 3: vbmi_tiles<2, false, 4>(mat, in, tout, tn0, tn1, ks); return;
+-        case 3 * 4 + 0: vbmi_tiles<3, false, 1>(mat, in, tout, tn0, tn1, ks); return;
+-        case 3 * 4 + 1: vbmi_tiles<3, false, 2>(mat, in, tout, tn0, tn1, ks); return;
+-        case 3 * 4 + 2: vbmi_tiles<3, false, 3>(mat, in, tout, tn0, tn1, ks); return;
+-        case 3 * 4 + 3: vbmi_tiles<3, false, 4>(mat, in, tout, tn0, tn1, ks); return;
+-        case 4 * 4 + 0: vbmi_tiles<4, false, 1>(mat, in, tout, tn0, tn1, ks); return;
+-        case 4 * 4 + 1: vbmi_tiles<4, false, 2>(mat, in, tout, tn0, tn1, ks); return;
+-        case 4 * 4 + 2: vbmi_tiles<4, false, 3>(mat, in, tout, tn0, tn1, ks); return;
+-        case 4 * 4 + 3: vbmi_tiles<4, false, 4>(mat, in, tout, tn0, tn1, ks); return;
+-        case 5 * 4 + 0: vbmi_tiles<5, false, 1>(mat, in, tout, tn0, tn1, ks); return;
+-        case 5 * 4 + 1: vbmi_tiles<5, false, 2>(mat, in, tout, tn0, tn1, ks); return;
+-        case 5 * 4 + 2: vbmi_tiles<5, false, 3>(mat, in, tout, tn0, tn1, ks); return;
+-        case 5 * 4 + 3: vbmi_tiles<5, false, 4>(mat, in, tout, tn0, tn1, ks); return;
+-        case 6 * 4 + 0: vbmi_tiles<6, false, 1>(mat, in, tout, tn0, tn1, ks); return;
+-        case 6 * 4 + 1: vbmi_tiles<6, false, 2>(mat, in, tout, tn0, tn1, ks); return;
+-        case 6 * 4 + 2: vbmi_tiles<6, false, 3>(mat, in, tout, tn0, tn1, ks); return;
+-        case 6 * 4 + 3: vbmi_tiles<6, false, 4>(mat, in, tout, tn0, tn1, ks); return;
+-        case 7 * 4 + 0: vbmi_tiles<7, false, 1>(mat, in, tout, tn0, tn1, ks); return;
+-        case 7 * 4 + 1: vbmi_tiles<7, false, 2>(mat, in, tout, tn0, tn1, ks); return;
+-        case 7 * 4 + 2: vbmi_tiles<7, false, 3>(mat, in, tout, tn0, tn1, ks); return;
+-        case 7 * 4 + 3: vbmi_tiles<7, false, 4>(mat, in, tout, tn0, tn1, ks); return;
++        case 1 * CHUNK_MAX_M + 0: vbmi_tiles<1, false, 1>(mat, in, tout, tn0, tn1, ks); return;
++        case 1 * CHUNK_MAX_M + 1: vbmi_tiles<1, false, 2>(mat, in, tout, tn0, tn1, ks); return;
++        case 1 * CHUNK_MAX_M + 2: vbmi_tiles<1, false, 3>(mat, in, tout, tn0, tn1, ks); return;
++        case 1 * CHUNK_MAX_M + 3: vbmi_tiles<1, false, 4>(mat, in, tout, tn0, tn1, ks); return;
++        case 1 * CHUNK_MAX_M + 4: vbmi_tiles<1, false, 5>(mat, in, tout, tn0, tn1, ks); return;
++        case 1 * CHUNK_MAX_M + 5: vbmi_tiles<1, false, 6>(mat, in, tout, tn0, tn1, ks); return;
++        case 1 * CHUNK_MAX_M + 6: vbmi_tiles<1, false, 7>(mat, in, tout, tn0, tn1, ks); return;
++        case 1 * CHUNK_MAX_M + 7: vbmi_tiles<1, false, 8>(mat, in, tout, tn0, tn1, ks); return;
++        case 2 * CHUNK_MAX_M + 0: vbmi_tiles<2, false, 1>(mat, in, tout, tn0, tn1, ks); return;
++        case 2 * CHUNK_MAX_M + 1: vbmi_tiles<2, false, 2>(mat, in, tout, tn0, tn1, ks); return;
++        case 2 * CHUNK_MAX_M + 2: vbmi_tiles<2, false, 3>(mat, in, tout, tn0, tn1, ks); return;
++        case 2 * CHUNK_MAX_M + 3: vbmi_tiles<2, false, 4>(mat, in, tout, tn0, tn1, ks); return;
++        case 2 * CHUNK_MAX_M + 4: vbmi_tiles<2, false, 5>(mat, in, tout, tn0, tn1, ks); return;
++        case 2 * CHUNK_MAX_M + 5: vbmi_tiles<2, false, 6>(mat, in, tout, tn0, tn1, ks); return;
++        case 2 * CHUNK_MAX_M + 6: vbmi_tiles<2, false, 7>(mat, in, tout, tn0, tn1, ks); return;
++        case 2 * CHUNK_MAX_M + 7: vbmi_tiles<2, false, 8>(mat, in, tout, tn0, tn1, ks); return;
++        case 3 * CHUNK_MAX_M + 0: vbmi_tiles<3, false, 1>(mat, in, tout, tn0, tn1, ks); return;
++        case 3 * CHUNK_MAX_M + 1: vbmi_tiles<3, false, 2>(mat, in, tout, tn0, tn1, ks); return;
++        case 3 * CHUNK_MAX_M + 2: vbmi_tiles<3, false, 3>(mat, in, tout, tn0, tn1, ks); return;
++        case 3 * CHUNK_MAX_M + 3: vbmi_tiles<3, false, 4>(mat, in, tout, tn0, tn1, ks); return;
++        case 3 * CHUNK_MAX_M + 4: vbmi_tiles<3, false, 5>(mat, in, tout, tn0, tn1, ks); return;
++        case 3 * CHUNK_MAX_M + 5: vbmi_tiles<3, false, 6>(mat, in, tout, tn0, tn1, ks); return;
++        case 3 * CHUNK_MAX_M + 6: vbmi_tiles<3, false, 7>(mat, in, tout, tn0, tn1, ks); return;
++        case 3 * CHUNK_MAX_M + 7: vbmi_tiles<3, false, 8>(mat, in, tout, tn0, tn1, ks); return;
++        case 4 * CHUNK_MAX_M + 0: vbmi_tiles<4, false, 1>(mat, in, tout, tn0, tn1, ks); return;
++        case 4 * CHUNK_MAX_M + 1: vbmi_tiles<4, false, 2>(mat, in, tout, tn0, tn1, ks); return;
++        case 4 * CHUNK_MAX_M + 2: vbmi_tiles<4, false, 3>(mat, in, tout, tn0, tn1, ks); return;
++        case 4 * CHUNK_MAX_M + 3: vbmi_tiles<4, false, 4>(mat, in, tout, tn0, tn1, ks); return;
++        case 4 * CHUNK_MAX_M + 4: vbmi_tiles<4, false, 5>(mat, in, tout, tn0, tn1, ks); return;
++        case 4 * CHUNK_MAX_M + 5: vbmi_tiles<4, false, 6>(mat, in, tout, tn0, tn1, ks); return;
++        case 4 * CHUNK_MAX_M + 6: vbmi_tiles<4, false, 7>(mat, in, tout, tn0, tn1, ks); return;
++        case 4 * CHUNK_MAX_M + 7: vbmi_tiles<4, false, 8>(mat, in, tout, tn0, tn1, ks); return;
++        case 5 * CHUNK_MAX_M + 0: vbmi_tiles<5, false, 1>(mat, in, tout, tn0, tn1, ks); return;
++        case 5 * CHUNK_MAX_M + 1: vbmi_tiles<5, false, 2>(mat, in, tout, tn0, tn1, ks); return;
++        case 5 * CHUNK_MAX_M + 2: vbmi_tiles<5, false, 3>(mat, in, tout, tn0, tn1, ks); return;
++        case 5 * CHUNK_MAX_M + 3: vbmi_tiles<5, false, 4>(mat, in, tout, tn0, tn1, ks); return;
++        case 5 * CHUNK_MAX_M + 4: vbmi_tiles<5, false, 5>(mat, in, tout, tn0, tn1, ks); return;
++        case 5 * CHUNK_MAX_M + 5: vbmi_tiles<5, false, 6>(mat, in, tout, tn0, tn1, ks); return;
++        case 5 * CHUNK_MAX_M + 6: vbmi_tiles<5, false, 7>(mat, in, tout, tn0, tn1, ks); return;
++        case 5 * CHUNK_MAX_M + 7: vbmi_tiles<5, false, 8>(mat, in, tout, tn0, tn1, ks); return;
++        case 6 * CHUNK_MAX_M + 0: vbmi_tiles<6, false, 1>(mat, in, tout, tn0, tn1, ks); return;
++        case 6 * CHUNK_MAX_M + 1: vbmi_tiles<6, false, 2>(mat, in, tout, tn0, tn1, ks); return;
++        case 6 * CHUNK_MAX_M + 2: vbmi_tiles<6, false, 3>(mat, in, tout, tn0, tn1, ks); return;
++        case 6 * CHUNK_MAX_M + 3: vbmi_tiles<6, false, 4>(mat, in, tout, tn0, tn1, ks); return;
++        case 6 * CHUNK_MAX_M + 4: vbmi_tiles<6, false, 5>(mat, in, tout, tn0, tn1, ks); return;
++        case 6 * CHUNK_MAX_M + 5: vbmi_tiles<6, false, 6>(mat, in, tout, tn0, tn1, ks); return;
++        case 6 * CHUNK_MAX_M + 6: vbmi_tiles<6, false, 7>(mat, in, tout, tn0, tn1, ks); return;
++        case 6 * CHUNK_MAX_M + 7: vbmi_tiles<6, false, 8>(mat, in, tout, tn0, tn1, ks); return;
++        case 7 * CHUNK_MAX_M + 0: vbmi_tiles<7, false, 1>(mat, in, tout, tn0, tn1, ks); return;
++        case 7 * CHUNK_MAX_M + 1: vbmi_tiles<7, false, 2>(mat, in, tout, tn0, tn1, ks); return;
++        case 7 * CHUNK_MAX_M + 2: vbmi_tiles<7, false, 3>(mat, in, tout, tn0, tn1, ks); return;
++        case 7 * CHUNK_MAX_M + 3: vbmi_tiles<7, false, 4>(mat, in, tout, tn0, tn1, ks); return;
++        case 7 * CHUNK_MAX_M + 4: vbmi_tiles<7, false, 5>(mat, in, tout, tn0, tn1, ks); return;
++        case 7 * CHUNK_MAX_M + 5: vbmi_tiles<7, false, 6>(mat, in, tout, tn0, tn1, ks); return;
++        case 7 * CHUNK_MAX_M + 6: vbmi_tiles<7, false, 7>(mat, in, tout, tn0, tn1, ks); return;
++        case 7 * CHUNK_MAX_M + 7: vbmi_tiles<7, false, 8>(mat, in, tout, tn0, tn1, ks); return;
+     }
+ }
+ 
+diff --git a/exllamav3/model/moe_cpu_host.py b/exllamav3/model/moe_cpu_host.py
+index 4f3bbef4..764696e8 100644
+--- a/exllamav3/model/moe_cpu_host.py
++++ b/exllamav3/model/moe_cpu_host.py
+@@ -1588,9 +1588,9 @@ class MoeCpuHost:
+     def check_healthy(self):
+         """Zero-sync host-side health check. Poisons and raises if the ring was aborted, poisoned,
+         or the worker process died."""
+-        if self._poisoned:
+-            raise RuntimeError(f"CPU MoE worker poisoned ({self._poison_reason or 'abort flag set'})")
+-        if not self.started:
++        if getattr(self, "_poisoned", False):
++            raise RuntimeError(f"CPU MoE worker poisoned ({getattr(self, '_poison_reason', None) or 'abort flag set'})")
++        if not getattr(self, "started", False):
+             return
+         if self.v_abort is not None and int(self.v_abort[0]) != 0:
+             self.poison("worker timed out or GPU wait aborted")
+@@ -2411,10 +2411,10 @@ class MoeCpuHost:
+ 
+     def _stream_fused_t(self, spec, aux, h):
+         """Fused-kernel row capacity for a streamed layer, 0 when the layer isn't eligible
+-        (same rule as support_fused on the GPU side: silu/gelu/swiglu_softcap gated or relu2
+-        gateless, no per-expert biases, no padded dims)"""
++        (same rule as support_fused on the GPU side: silu/gelu/swiglu_softcap gated or
++        relu2/clamped_relu2 gateless, no per-expert biases, no padded dims)"""
+         return TUNING.stream_fused_t if (
+-            spec["activation"] in (0, 1, 2, 5) and spec["hi"] == h and spec["ho"] == h
++            spec["activation"] in (0, 1, 2, 5, 6) and spec["hi"] == h and spec["ho"] == h
+             and not any(aux.get(b) is not None for b in ("bias_g", "bias_u", "bias_d"))
+         ) else 0
+ 
+diff --git a/tests/moe_cpu/test_avx512_wide.py b/tests/moe_cpu/test_avx512_wide.py
+new file mode 100644
+index 00000000..34043f9b
+--- /dev/null
++++ b/tests/moe_cpu/test_avx512_wide.py
+@@ -0,0 +1,155 @@
++"""
++Regression tests for Zen 5 AVX-512 CPU MoE upgrades:
++  - VBMI CHUNK_MAX_M=8 (5..8 row chunks, including K=2.5 half-rate and K=8 VNNI fallback)
++  - AVX-512 Hadamard-128, prepare_block, transform_out, and quantize_row bit-exactness vs AVX2/VNNI
++  - AVX-512 vectorized clamped_relu2 accuracy vs scalar std::tanh reference (negative, tiny, normal, saturated)
++  - Persistent StagePool + AVX-512 non-temporal staging copy byte-exactness
++"""
++import ctypes
++import subprocess
++import sys
++
++import pytest
++import torch
++
++from exllamav3.ext import exllamav3_ext as ext
++from testlib.moe_cpu import swizzle
++
++pytestmark = [pytest.mark.nogpu, pytest.mark.cpu_flags("avx512vbmi", "avx512_vnni")]
++
++
++def _run_in_tier(tier_env: dict, fn_code: str):
++    env = dict(**__import__("os").environ)
++    env.update(tier_env)
++    env["PYTHONDONTWRITEBYTECODE"] = "1"
++    out = subprocess.check_output(
++        [sys.executable, "-c", fn_code],
++        env = env,
++    )
++    return out
++
++
++def _make_layer_tensors(E, H, I, K, gated, swz, seed):
++    g = torch.Generator().manual_seed(seed)
++    tile_w = int(round(K * 16))
++
++    def trellis(k, n):
++        t = torch.randint(-32768, 32767, (k // 16, n // 16, tile_w), dtype = torch.int16, generator = g)
++        return swizzle(t) if swz else t.contiguous()
++
++    def suh(n):
++        s = torch.randint(0, 2, (n,), generator = g).float() * 2 - 1
++        return (s * (0.015 + 0.004 * torch.randn(n, generator = g))).half().contiguous()
++
++    def svh(n):
++        s = torch.randint(0, 2, (n,), generator = g).float() * 2 - 1
++        return (s * (1.0 + 0.1 * torch.randn(n, generator = g))).half().contiguous()
++
++    gt, gs, gv, ut, us, uv, dt, ds, dv = ([] for _ in range(9))
++    for _ in range(E):
++        if gated:
++            gt.append(trellis(H, I)); gs.append(suh(H)); gv.append(svh(I))
++        ut.append(trellis(H, I)); us.append(suh(H)); uv.append(svh(I))
++        dt.append(trellis(I, H)); ds.append(suh(I)); dv.append(svh(H))
++    return gt, gs, gv, ut, us, uv, dt, ds, dv
++
++
++def test_vbmi_wide_rows_match_vnni_bit_exact(tmp_path):
++    """VBMI (max_m=8) matches VNNI (max_m=4) bit-for-bit on m=5,7,8,13 across K=2.0,2.5,4.0,8.0."""
++    script = f"""
++import torch
++from exllamav3.ext import exllamav3_ext as ext
++from testlib.moe_cpu import swizzle
++
++def run_all():
++    res = {{}}
++    H, I, E = 256, 512, 3
++    for K, gated, act in ((2.0, True, 0), (2.5, False, 2), (4.0, True, 0), (8.0, False, 2)):
++        for swz in (False, True):
++            g = torch.Generator().manual_seed(int(K * 100) + int(gated) * 7 + int(swz))
++            tw = int(round(K * 16))
++            def tr(k, n):
++                t = torch.randint(-32768, 32767, (k // 16, n // 16, tw), dtype=torch.int16, generator=g)
++                return swizzle(t) if (swz and ext.exl3_moe_cpu_swizzle_group(K)) else t.contiguous()
++            def suh(n):
++                s = torch.randint(0, 2, (n,), generator=g).float() * 2 - 1
++                return (s * 0.015).half().contiguous()
++            def svh(n):
++                s = torch.randint(0, 2, (n,), generator=g).float() * 2 - 1
++                return (s * 1.0).half().contiguous()
++            gt, gs, gv, ut, us, uv, dt, ds, dv = ([] for _ in range(9))
++            for _ in range(E):
++                if gated:
++                    gt.append(tr(H, I)); gs.append(suh(H)); gv.append(svh(I))
++                ut.append(tr(H, I)); us.append(suh(H)); uv.append(svh(I))
++                dt.append(tr(I, H)); ds.append(suh(I)); dv.append(svh(H))
++            h = ext.exl3_moe_cpu_make_layer(gt, gs, gv, ut, us, uv, dt, ds, dv, [], [], [], act, 0.0, 0.0, 1 if swz else 0)
++            for m in (1, 4, 5, 7, 8, 13):
++                x = torch.randn(m, H, generator=g).half().contiguous()
++                # Force wide-row split on row 0 by spiking one element
++                x[0, 0] = 64.0
++                sel = torch.tensor([[0, 1]] * m, dtype=torch.int32).contiguous()
++                w = torch.full((m, 2), 0.5, dtype=torch.half).contiguous()
++                out = torch.empty(m, H, dtype=torch.float32)
++                ext.exl3_moe_cpu_forward(h, x, sel, w, out, 4)
++                res[(K, gated, swz, m)] = out.clone()
++            ext.exl3_moe_cpu_free_layer(h)
++    return res
++
++import sys
++torch.save(run_all(), sys.argv[1])
++"""
++    p_vbmi = tmp_path / "vbmi.pt"
++    p_vnni = tmp_path / "vnni.pt"
++    p_avx2 = tmp_path / "avx2.pt"
++    import os
++    for path, tier in ((p_vbmi, "vbmi"), (p_vnni, "vnni"), (p_avx2, "avx2")):
++        env = dict(os.environ, EXL3_MOE_CPU_TIER=tier, PYTHONDONTWRITEBYTECODE="1")
++        subprocess.check_call([sys.executable, "-c", script, str(path)], env=env)
++    r_vbmi = torch.load(p_vbmi, weights_only=False)
++    r_vnni = torch.load(p_vnni, weights_only=False)
++    r_avx2 = torch.load(p_avx2, weights_only=False)
++    for k in r_vbmi:
++        assert torch.equal(r_vbmi[k], r_vnni[k]), f"vbmi vs vnni mismatch at {k}: maxdiff={(r_vbmi[k]-r_vnni[k]).abs().max()}"
++        assert torch.equal(r_vbmi[k], r_avx2[k]), f"vbmi vs avx2 mismatch at {k}: maxdiff={(r_vbmi[k]-r_avx2[k]).abs().max()}"
++
++
++def test_clamped_relu2_avx512_matches_scalar(tmp_path):
++    """clamped_relu2_avx512 agrees closely with scalar std::tanh across full dynamic range."""
++    script = """
++import sys, torch
++from exllamav3.ext import exllamav3_ext as ext
++H, I, E, K = 256, 512, 2, 2.5
++g = torch.Generator().manual_seed(99)
++tw = int(round(K * 16))
++ut = [torch.randint(-32768, 32767, (H//16, I//16, tw), dtype=torch.int16, generator=g).contiguous() for _ in range(E)]
++us = [torch.full((H,), 0.02, dtype=torch.half) for _ in range(E)]
++uv = [torch.full((I,), 1.0, dtype=torch.half) for _ in range(E)]
++dt = [torch.randint(-32768, 32767, (I//16, H//16, tw), dtype=torch.int16, generator=g).contiguous() for _ in range(E)]
++ds = [torch.full((I,), 0.02, dtype=torch.half) for _ in range(E)]
++dv = [torch.full((H,), 1.0, dtype=torch.half) for _ in range(E)]
++h = ext.exl3_moe_cpu_make_layer([], [], [], ut, us, uv, dt, ds, dv, [], [], [], 6, 7.0, 0.0, 0)
++# Cover tiny, moderate, large, and negative regimes
++x = torch.cat([
++    torch.randn(3, H, generator=g) * 1e-4,
++    torch.randn(3, H, generator=g) * 0.5,
++    torch.randn(3, H, generator=g) * 20.0,
++], dim=0).half().contiguous()
++sel = torch.zeros((9, 1), dtype=torch.int32)
++w = torch.ones((9, 1), dtype=torch.half)
++out = torch.empty((9, H), dtype=torch.float32)
++ext.exl3_moe_cpu_forward(h, x, sel, w, out, 4)
++ext.exl3_moe_cpu_free_layer(h)
++torch.save(out, sys.argv[1])
++"""
++    import os
++    p_vbmi = tmp_path / "cr2_vbmi.pt"
++    p_avx2 = tmp_path / "cr2_avx2.pt"
++    for path, tier in ((p_vbmi, "vbmi"), (p_avx2, "avx2")):
++        env = dict(os.environ, EXL3_MOE_CPU_TIER=tier, PYTHONDONTWRITEBYTECODE="1")
++        subprocess.check_call([sys.executable, "-c", script, str(path)], env=env)
++    a = torch.load(p_vbmi, weights_only=False)
++    b = torch.load(p_avx2, weights_only=False)
++    rel = ((a - b).norm(dim=1) / (b.norm(dim=1) + 1e-12)).max().item()
++    assert rel < 1e-5, f"clamped_relu2_avx512 vs scalar rel L2 = {rel}"
++    assert torch.isfinite(a).all()

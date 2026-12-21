@@ -6,6 +6,8 @@
 #   setup/requant_draft.sh inkling    Inkling 2 Mini's drafter, 8.0 bpw -> models/Inkling-2-Mini-DFlash2-EXL3-8.0bpw
 #   setup/requant_draft.sh qwen4      Qwen4-35B-A3B's drafter, 8.0 bpw -> models/Qwen4-35B-A3B-DFlash2-EXL3-8.0bpw
 #   setup/requant_draft.sh qwen4-6.0  the same at 6.0 bpw -> models/Qwen4-35B-A3B-DFlash2-EXL3-6.0bpw
+#   setup/requant_draft.sh nemochonk  NemoChonk-Nano-95B-A7B's drafter, 4.0 bpw -> models/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw
+#   setup/requant_draft.sh nemochonk-5.0  the same at 5.0 bpw -> models/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-5.0bpw
 #   setup/requant_draft.sh --dry-run  print the command only (before the other argument)
 #
 # Source: incoai/Qwen3.8-27B-DFlash2, revision 015e795645c74b1a0eeef3b570031fb62e769bc5, Apache-2.0
@@ -47,7 +49,10 @@ case $bits in
     qwen4 | qwen4-6.0)
         bits=8.0; [ "$bits_arg" = qwen4-6.0 ] && bits=6.0
         name=Qwen4-35B-A3B-DFlash2 work_name=qwen4-dflash2 SOURCE=${QWEN4_SOURCE:-$ROOT/models/Qwen4-35B-A3B-DFlash2-bf16} ;;
-    *) echo "usage: $0 [--dry-run] [3.0|3.5|inkling|qwen4|qwen4-6.0]" >&2; exit 2 ;;
+    nemochonk | nemochonk-5.0)
+        bits=4.0; [ "$bits_arg" = nemochonk-5.0 ] && bits=5.0
+        name=NemoChonk-Nano-95B-A7B-DFlash2 work_name=nemochonk-dflash2 SOURCE=${NEMOCHONK_SOURCE:-$ROOT/models/NemoChonk-Nano-95B-A7B-DFlash2-bf16} ;;
+    *) echo "usage: $0 [--dry-run] [3.0|3.5|inkling|qwen4|qwen4-6.0|nemochonk|nemochonk-5.0]" >&2; exit 2 ;;
 esac
 
 output=$ROOT/models/$name-EXL3-${bits}bpw
@@ -62,7 +67,7 @@ if $dry_run; then
 fi
 
 [ -f "$SOURCE/config.json" ] && [ -f "$SOURCE/model.safetensors" ] || {
-    echo "missing bf16 source in $SOURCE; run setup/download_models.sh draft-bf16 (inkling-draft-bf16, qwen4-draft)" >&2; exit 1; }
+    echo "missing bf16 source in $SOURCE; run setup/download_models.sh draft-bf16 (inkling-draft-bf16, qwen4-draft, nemochonk-draft)" >&2; exit 1; }
 [ -f "$EXLLAMAV3_DIR/convert.py" ] || { echo "missing $EXLLAMAV3_DIR/convert.py; run setup/build_exllamav3.sh" >&2; exit 1; }
 # The job can't resume, so never reuse a work dir or overwrite an output
 [ ! -e "$output" ] && [ ! -e "$work" ] || {

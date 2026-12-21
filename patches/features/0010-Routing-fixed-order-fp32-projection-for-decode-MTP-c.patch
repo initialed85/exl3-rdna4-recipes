@@ -1,0 +1,69 @@
+From 0a28d8e36f3db98d0a380ff7fe00d49d5dd9581f Mon Sep 17 00:00:00 2001
+From: Parth Thakre <144053824+parth-thakre@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:17:39 +0530
+Subject: [PATCH 10/28] Routing: fixed-order fp32 projection for
+ decode/MTP-class rows of DS3 routers
+
+routing_ds3 projected every multi-row call with torch.matmul on an fp32 copy
+of the activations: a cast kernel plus a BLAS SGEMM, on the critical path of
+every MTP verify window and small batch (on NemoChonk the CPU split job
+cannot be issued until routing finishes). Up to _ROUTING_F32_FAST_MIN_R
+(64) rows now go through ext.routing_gemv_f32, the same fixed-order fp32
+kernels routing_std already uses at these row counts. That is one launch, and
+every row gets exactly the bits the single-row decode GEMV gives it (the
+matmul differed by up to ~1e-5). Prefill-sized calls keep the matmul.
+EXL3_ROUTING_DS3_ROWS=0 restores the matmul.
+
+This changes the routing bits of verify rows and short prefills (towards
+the single-row decode values), so greedy output is not bit-identical to the
+previous build. NemoChonk SC2.60bpw MTP d2 + sparse_draft_head 65536,
+SPLIT=368, static placement: bs1 step 19.86 -> 17.99 ms (97.7 -> 107.8
+tok/s), bs2 step 29.96 -> 28.32 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ exllamav3/modules/block_sparse_mlp_routing.py | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/exllamav3/modules/block_sparse_mlp_routing.py b/exllamav3/modules/block_sparse_mlp_routing.py
+index 3ba454c1..c4bba3ff 100644
+--- a/exllamav3/modules/block_sparse_mlp_routing.py
++++ b/exllamav3/modules/block_sparse_mlp_routing.py
+@@ -22,6 +22,10 @@ ROUTING_CACHE_ROWS = 128
+ _routing_f32_fast_enable = os.environ.get("EXL3_ROUTING_FAST", "1") != "0"
+ _ROUTING_F32_FAST_MIN_R = 64
+ 
++# Grouped DS3 routers project decode/MTP-class row counts (<= _ROUTING_F32_FAST_MIN_R) with the fixed-order fp32
++# kernel (the same bits per row as the single-row GEMV) instead of an fp32 matmul; 0 keeps the matmul
++_ds3_rows_fixed = os.environ.get("EXL3_ROUTING_DS3_ROWS", "1") != "0"
++
+ 
+ def _use_fast_f32(bsz, cfg, y, params) -> bool:
+     return (
+@@ -212,8 +216,9 @@ def routing_ds3(bsz, cfg, y, params):
+     """Group-limited DS3 routing (n_group > 1): fp32 logits (the reference gate's precision;
+     with hundreds of experts the selection margins sit below fp16 resolution), group scores
+     from each group's two best biased scores, the topk_group best groups eligible, top-K over
+-    those, weights from the unbiased scores. Single rows project with the fixed-order fp32
+-    GEMV, other row counts with an fp32 matmul; selection and weights run in one kernel
++    those, weights from the unbiased scores. Up to _ROUTING_F32_FAST_MIN_R rows project with the
++    fixed-order fp32 GEMV (the same bits per row for any row count), prefill-sized calls with an fp32
++    matmul; selection and weights run in one kernel
+     (routing_ds3_group). The torch composition stays for the all-experts calibration pass."""
+     if params.get("activate_all_experts"):
+         return _routing_ds3_torch(bsz, cfg, y, params)
+@@ -227,6 +232,14 @@ def routing_ds3(bsz, cfg, y, params):
+         logits = cfg.router_logits_f32_bsz1
+         ext.routing_gemv_f32(y.view(-1), cfg.gate_tensor_t, logits.view(-1))
+         selected_experts, routing_weights = cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
++    elif _ds3_rows_fixed and bsz <= _ROUTING_F32_FAST_MIN_R and y.dtype == torch.half and cfg.gate_tensor.dtype == torch.half:
++        # Decode/MTP-class row counts (verify windows, small batches): the fixed-order fp32 projection,
++        # the same bits per row as the single-row GEMV and no fp32 cast + BLAS call on the critical path
++        _gate_t(cfg)
++        _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
++        logits = g_tensor_cache.get_bucketed(y.device, bsz * E, torch.float, "moe_route_logits_f32").view(bsz, E)
++        y2 = y.view(-1, y.shape[-1])
++        ext.routing_gemv_f32(y2 if y2.is_contiguous() else y2.contiguous(), cfg.gate_tensor_t, logits)
+     else:
+         if cfg.gate_tensor_f32 is None:
+             cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()

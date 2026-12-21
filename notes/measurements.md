@@ -9,6 +9,7 @@ The detail behind the main [`README.md`](../README.md): how each profile and pat
   - [What 128k needs, and what lowers it (2026-10-14)](#what-128k-needs-and-what-lowers-it-2026-10-14)
 - [Recommended request settings](#recommended-request-settings)
 - [Results](#results)
+  - [NemoChonk-Nano-95B-A7B (2026-12-21)](#nemochonk-nano-95b-a7b-2026-12-21)
   - [Windows 11 WSL2 (2026-12-20)](#windows-11-wsl2-2026-12-20)
   - [RDNA4 WMMA comparison](#rdna4-wmma-comparison)
   - [Muse-Glimmer-1.5-30B (2026-12-19)](#muse-glimmer-15-30b-2026-12-19)
@@ -154,9 +155,57 @@ and the rows marked SC H4. SC H4 is the Qwen3.8 default and ran about 3% slower 
 
 The batching section, the self-calibrated comparison and rows
 marked "new base" are on exllamav3 0662fac + our patches (the previous base) and TabbyAPI 2fd6cc7; "Current base"
-tracks each move from 9cc3bd1 through v1.6.5, v1.6.6, v1.6.7, `b053208`, `ba40190`, `ee128030`, `e900f844`, and `889cdeb9` to the current base `7c6c5b1f` (`v1.7.4` + 77); the rest are on the old base (exllamav3 f1cf869 + the single-request
+tracks each move from 9cc3bd1 through v1.6.5, v1.6.6, v1.6.7, `b053208`, `ba40190`, `ee128030`, `e900f844`, `889cdeb9`, and `7c6c5b1f` to the current base `603c31c4` (`v1.7.5`); the rest are on the old base (exllamav3 f1cf869 + the single-request
 patches, TabbyAPI f07131c). Context sizes like "80k" mean the server's `max_seq_len`/`cache_size` (80k = 81,920
 tokens).
+
+### NemoChonk-Nano-95B-A7B (2026-12-21)
+
+Full `v1.7.5` (`603c31c4`) RDNA4 + Zen 5 AVX-512 roofline campaign (`ba2aaf4c`, 28 commits above `603c31c4`) and
+15-cell unified quality evaluation on a dedicated 16 GB RX 9070 XT (`gfx1201`, `584.8 GB/s` measured raw GDDR6 read
+roof, ROCm 7.2 / PyTorch `2.13.0+rocm7.2`) + Ryzen 7 9700X (8-core Zen 5 AVX-512 VBMI, `58.01 GB/s` measured DDR5
+STREAM roof) + 32 GB DDR5 (`30.2 GiB` usable), TabbyAPI `d6c644d`. Every benchmark run below recorded **`0` HIP
+allocator retries**.
+
+#### Direct ExLlamaV3 A/B (`SPLIT=368`, `256k` Q4 KV, 4 coding prompts × 512 tokens)
+
+| Build & config | Solo decode | 2-slot agg | Prefill 32k | Prefill 128k | Needle 32k/128k | Peak VRAM | Host RSS |
+|:---|---:|---:|---:|---:|:---|---:|---:|
+| Stock `v1.7.5` (`603c31c4`, `NO_DRAFT`, `c=1024`) | 60.3 tok/s | — | 744 tok/s | 725 tok/s | pass / pass | 15,721 MiB | 24.18 GiB |
+| RDNA4 base (`1bec38bf`, `NO_DRAFT`, `c=1024`) | 60.8 tok/s | — | 741 tok/s | 729 tok/s | pass / pass | 15,956 MiB | 24.01 GiB |
+| Stock `v1.7.5` (`603c31c4`, `MTP d3`, `c=1024`) | 64.8 tok/s | 99.4 tok/s | 744 tok/s | 725 tok/s | pass / pass | 15,721 MiB | 24.18 GiB |
+| **Patched `ba2aaf4c` (`NO_DRAFT`, `c=2048`, `bal=1`)** | **90.7 tok/s** | **134.2 tok/s** | **1,918 tok/s** | **1,790 tok/s** | pass / pass | 14,804 MiB | 24.30 GiB |
+| **Patched `ba2aaf4c` (`NO_DRAFT`, `c=4096`, `bal=1`)** | — | — | **2,390 tok/s** | **2,267 tok/s** | — | 15,186 MiB | 24.15 GiB |
+| **Patched `ba2aaf4c` (`NO_DRAFT`, `c=8192`, `bal=1`)** | — | — | **2,682 tok/s** | **2,604 tok/s** | — | 15,454 MiB | 24.05 GiB |
+| **Patched `ba2aaf4c` (`MTP dyn3 c=0.55 + sh64k`, `c=2048`)** | **110.8 tok/s** | **144.7 tok/s** | **1,730 tok/s** | **1,742 tok/s** | — / pass | 15,904 MiB | 24.00 GiB |
+| **Patched `ba2aaf4c` (`MTP dyn3 c=0.55 + sh64k`, `128k`, `SPLIT=352`)** | **114.7 tok/s** | **147.0 tok/s** | — | — | — | 16,104 MiB | — |
+| **Patched `ba2aaf4c` (`MTP d1 + sh64k`, `128k`, `SPLIT=352`)** | 110.3 tok/s | **161.8 tok/s** | — | — | — | 16,082 MiB | — |
+
+#### Live TabbyAPI (`d6c644d`) & DFlash2 4.0 bpw quantization
+
+- **Live TabbyAPI (`EXL3_DEC_Q4W=0`, `EXL3_MOE_CPU_SWAP=0`, `EXL3_MOE_SPLIT_BALANCE=1`, persistent `~/.cache`, 3 × 768-tok sequential + 2-way concurrent):**
+  - Default `256k` (`SPLIT=368`, `MTP dyn3 c=0.55 + sh64k`): **`103.0 / 120.1 / 129.0 tok/s`** solo (`0.88 / 0.28 / 0.23 s` TTFT), **`139.6 tok/s`** 2-slot (`72.7 / 79.6`), up from `76.1 / 77.2 / 77.0` solo and `96.3` 2-slot on RDNA4 base `1bec38bf`.
+  - Fast `128k` (`SPLIT=352`, `MTP dyn3 c=0.55 + sh64k`): **`118.3 / 118.0 / 120.3 tok/s`** solo (`0.78 / 0.22 / 0.18 s` TTFT), **`142.3 tok/s`** 2-slot (`75.7 / 74.0`); with `MTP d1`: **`150.0 tok/s`** 2-slot (`78.1 / 78.5`).
+- **DFlash2 drafter quantization (`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`, `58774b4a`):**
+  - BF16 (`1.84 GB`): `85.0 tok/s`, `16,280 MiB` peak VRAM (`2.61 tok/rd` in static `d=15` tap probe, matching upstream's `2.57 tok/rd` mean).
+  - EXL3 `5.0 bpw` (`728 MB` disk): `99.7 tok/s`, `15,174 MiB` (`-1,106 MiB`, `2.64 tok/rd`).
+  - EXL3 `4.0 bpw` (`634 MB` disk / `366 MB` weights): **`101.7 tok/s`** (`+19.6%`), `15,096 MiB` (**`-1,184 MiB`**, `2.65 tok/rd`), reaching **`117.2 tok/s`** diverse mean and **`130.0 tok/s`** structured JSON/tool-calling at `128k` (`SPLIT=336`, `dyn15 c=0.45`).
+- **GPU-resident Pixtral Vision (`vision_offload: false`, `SPLIT=368`, `0` retries):** `128k` Q4 KV + DFlash2 `4.0 bpw` ran at `110.5` solo / `146.3` 2-slot (`16,289 MiB` peak); `96k` Q4 KV + `MTP d2` ran at `110.2` solo / `152.3` 2-slot (`16,248 MiB` peak). Default `vision_offload: true` keeps full `256k` KV in VRAM (`16,109 MiB` peak, `28.45 GiB` host RAM).
+
+#### Quality, PPL/KL, secondary models & verification gates (`ba2aaf4c`)
+
+- **15-cell unified evaluation (12 completed tasks `T1`–`T9a`, `T10a`–`T10c`; `T9b` skipped after `/tmp` reboot):**
+  - **`nemochonk @ low`:** **`8.87 / 10`** (#1 overall), **`8.86`** (#1 pure text), **`9.34`** (#1 engineering), **`7.97`** (#1 anti-slop T10), **`12/12` clean stops**, `20/20` JSON T4, `26/26` systems pytest T5, `17/17` bug-hunt patch T6, `28.65/30` 50k codebase audit T8, `20/20` Pixtral chart OCR T9a (`0` spatial hallucinations, `0` CJK leaks, `0` repetition loops).
+  - **`nemochonk @ medium*` *(experimental)*:** `8.77 / 10` (#2), `11/12` clean stops (truncated T8 at 61,440 cap).
+  - **`nemochonk @ high` *(upstream Jinja default)*:** `7.22 / 10` (#13), `10/12` clean stops — exhausted 65,535 tokens on T5 (`0/26`) and 61,439 on T8 (`0/30` shipped) with zero final output, motivating [serve/templates/nemochonk-low-default.jinja](../serve/templates/nemochonk-low-default.jinja).
+- **Large-chunk prefill PPL/KL gate (4,096 tokens, Q4 KV, vs RDNA4 baseline `1bec38bf`):**
+  - `chunk=2048`: PPL `6.96490` vs `6.97577` (**`-0.156%`**), top-1 `96.27%`, top-16 KL `0.003953 nats`.
+  - `chunk=4096`: PPL `6.95769` vs `6.94931` (**`+0.121%`**), top-1 `96.00%`, top-16 KL `0.004108 nats`.
+  - `chunk=8` (`bal=0`): PPL `6.97290` vs `6.97292` (**`-0.0004%`**), top-1 `97.07%`, top-16 KL `0.00300 nats`.
+- **Secondary models on the `v1.7.5` stack (`0` retries):**
+  - **Qwen4-35B-A3B `3.65 bpw` + DFlash2-bf16 (`SPLIT=128`, dynamic):** bs1 `121.08 → 137.48 tok/s` (**`+13.5%`** vs `1bec38bf`), prefill 4k/16k `1,921/2,980 → 1,996/3,186 tok/s` (`+3.9% / +7.2%`), bs4 `208.96 tok/s`.
+  - **Muse-Glimmer-1.5 `3.5 bpw` + assistant `4.0 bpw`:** bs1 `75.39 → 79.51 tok/s` (**`+5.5%`**), bs2 `132.88 → 135.21 tok/s`, prefill 4k/16k `1,633/1,954 → 2,010/2,023 tok/s` (**`+23.1%`** at 4k).
+- **Automated gates:** `721 passed, 120 skipped, 0 failed` on targeted audit/regression suites (`1,161 passed` across full unit/kernel suites); `144/144` bit-exact multi-row fused RMSNorm (`torch.equal` vs `ext.rms_norm`); `test_gemv32.py` 100% PASS; `14/14` shared CUDA/HIP source files preprocess cleanly without `USE_ROCM`; dual independent **`SHIP`** sign-off from Astra 6.3 and Fable 5.2.
 
 ### Windows 11 WSL2 (2026-12-20)
 

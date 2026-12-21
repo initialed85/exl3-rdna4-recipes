@@ -1,0 +1,94 @@
+{#- Modified copy of mistralai/NemoChonk-Nano-95B-A7B-Preview's chat template (from
+    turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 at e92fe3db), licensed under the Mistral 5 Ecosystem Open-Weight
+    License (see LICENSE.nemochonk-mistral5 next to this file). Changes: defaults reasoning_effort to "low" instead
+    of upstream "high" when omitted (preventing 65k-token overthink truncation on hard tasks), aliases OpenAI effort
+    names minimal/none/off -> low and xhigh -> max, and validates the resolved effort before embedding it in
+    [MODEL_SETTINGS]. Explicit low, high, max, and experimental medium pass through unchanged.
+    serve/config.nemochonk.yml selects it (prompt_template); setup/install_tabby.sh copies it to tabbyAPI/templates/. -#}
+{{- bos_token -}}
+{%- set _re_raw = reasoning_effort | default(none) -%}
+{%- set _re_map = {'minimal': 'low', 'none': 'low', 'off': 'low', 'xhigh': 'max'} -%}
+{%- if _re_raw is none or (_re_raw is string and _re_raw == "") -%}
+    {%- set _re_eff = 'low' -%}
+{%- elif _re_raw is string -%}
+    {%- set _re_eff = _re_map.get(_re_raw, _re_raw) -%}
+{%- else -%}
+    {{- raise_exception('Unexpected reasoning_effort ' ~ _re_raw ~ '. Supported efforts are low, medium, high and max.') -}}
+{%- endif -%}
+{%- if _re_eff not in ('low', 'medium', 'high', 'max') -%}
+    {{- raise_exception('Unexpected reasoning_effort ' ~ _re_raw ~ '. Supported efforts are low, medium, high and max.') -}}
+{%- endif -%}
+{%- set ns = namespace(system_prompt="", reasoning_effort=_re_eff) -%}
+{%- for msg in messages -%}
+    {%- if msg["role"] == "system" -%}
+        {%- if msg["content"] is string -%}
+            {%- set ns.system_prompt = msg["content"] -%}
+        {%- else -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "text" -%}
+                    {%- set ns.system_prompt = ns.system_prompt + part["text"] -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if ns.system_prompt != "" -%}
+    {{- "[SYSTEM_PROMPT]" + ns.system_prompt + "[/SYSTEM_PROMPT]" -}}
+{%- endif -%}
+{%- if tools is defined and tools is not none and tools | length > 0 -%}
+    {{- "[AVAILABLE_TOOLS]" + (tools | tojson) + "[/AVAILABLE_TOOLS]" -}}
+{%- endif -%}
+{%- if ns.reasoning_effort is not none -%}
+    {{- '[MODEL_SETTINGS]{"reasoning_effort": "' + ns.reasoning_effort + '"}[/MODEL_SETTINGS]' -}}
+{%- endif -%}
+{%- for msg in messages -%}
+    {%- if msg["role"] == "system" -%}
+    {%- elif msg["role"] == "user" -%}
+        {{- "[INST]" -}}
+        {%- if msg["content"] is string -%}
+            {{- msg["content"] -}}
+        {%- else -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "text" -%}
+                    {{- part["text"] -}}
+                {%- elif part["type"] == "image" or part["type"] == "image_url" -%}
+                    {{- "[IMG]" -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- "[/INST]" -}}
+    {%- elif msg["role"] == "assistant" -%}
+        {%- if msg.get("reasoning_content") -%}
+            {{- "[THINK]" + msg["reasoning_content"] + "[/THINK]" -}}
+        {%- elif msg.get("thinking") -%}
+            {{- "[THINK]" + msg["thinking"] + "[/THINK]" -}}
+        {%- endif -%}
+        {%- if msg.get("content") is string -%}
+            {{- msg["content"] -}}
+        {%- elif msg.get("content") is iterable -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "thinking" -%}
+                    {{- "[THINK]" + part["thinking"] + "[/THINK]" -}}
+                {%- elif part["type"] == "text" -%}
+                    {{- part["text"] -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- if msg.get("tool_calls") -%}
+            {%- for tc in msg["tool_calls"] -%}
+                {%- set fn = tc["function"] if "function" in tc else tc -%}
+                {%- set args = fn["arguments"] if fn["arguments"] is string else (fn["arguments"] | tojson) -%}
+                {{- "[TOOL_CALLS]" + fn["name"] + "[ARGS]" + args -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- eos_token -}}
+    {%- elif msg["role"] == "tool" -%}
+        {{- "[TOOL_RESULTS]" -}}
+        {%- if msg["content"] is string -%}
+            {{- msg["content"] -}}
+        {%- else -%}
+            {{- msg["content"] | tojson -}}
+        {%- endif -%}
+        {{- "[/TOOL_RESULTS]" -}}
+    {%- endif -%}
+{%- endfor -%}
