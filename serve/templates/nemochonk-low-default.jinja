@@ -3,7 +3,9 @@
     License (see LICENSE.nemochonk-mistral5 next to this file). Changes: defaults reasoning_effort to "low" instead
     of upstream "high" when omitted (preventing 65k-token overthink truncation on hard tasks), aliases OpenAI effort
     names minimal/none/off -> low and xhigh -> max, and validates the resolved effort before embedding it in
-    [MODEL_SETTINGS]. Explicit low, high, max, and experimental medium pass through unchanged.
+    [MODEL_SETTINGS]. Explicit low, high, max, and experimental medium pass through unchanged. Also concatenates
+    multiple system messages in order (separated by a blank line) instead of overwriting the first, so TabbyAPI's
+    developer-to-system mapping never drops earlier instructions.
     serve/config.nemochonk.yml selects it (prompt_template); setup/install_tabby.sh copies it to tabbyAPI/templates/. -#}
 {{- bos_token -}}
 {%- set _re_raw = reasoning_effort | default(none) -%}
@@ -21,14 +23,22 @@
 {%- set ns = namespace(system_prompt="", reasoning_effort=_re_eff) -%}
 {%- for msg in messages -%}
     {%- if msg["role"] == "system" -%}
+        {%- set part_ns = namespace(text="") -%}
         {%- if msg["content"] is string -%}
-            {%- set ns.system_prompt = msg["content"] -%}
+            {%- set part_ns.text = msg["content"] -%}
         {%- else -%}
             {%- for part in msg["content"] -%}
                 {%- if part["type"] == "text" -%}
-                    {%- set ns.system_prompt = ns.system_prompt + part["text"] -%}
+                    {%- set part_ns.text = part_ns.text + part["text"] -%}
                 {%- endif -%}
             {%- endfor -%}
+        {%- endif -%}
+        {%- if part_ns.text != "" -%}
+            {%- if ns.system_prompt != "" -%}
+                {%- set ns.system_prompt = ns.system_prompt + "\n\n" + part_ns.text -%}
+            {%- else -%}
+                {%- set ns.system_prompt = part_ns.text -%}
+            {%- endif -%}
         {%- endif -%}
     {%- endif -%}
 {%- endfor -%}

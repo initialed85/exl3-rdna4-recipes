@@ -8,7 +8,7 @@
 #                                     (32 GB) and reads a 20.8 GB n-gram table from MODELS as it runs, so keep MODELS on an SSD
 #   CTX=1m container/run.sh           Qwen4-35B-A3B native 1M context preset (1024k Q4 KV, BATCH=1, SPLIT=240, VISION=0)
 #   SPLIT=160 container/run.sh        Qwen4 next to a desktop (~1.9 GB VRAM held): 32 more experts per layer on CPU
-#   MODEL=nemochonk container/run.sh  NemoChonk-Nano-95B-A7B EXL3 SC2.60bpw (~31.7 GB, 32 GB RAM, 256k, 2 slots, MTP dyn3)
+#   MODEL=nemochonk container/run.sh  NemoChonk-Nano-95B-A7B EXL3 SC2.60bpw (~34.1 GB / 31.8 GiB, 32 GB RAM, 256k, 2 slots, MTP dyn3)
 #   MODEL=qwen38 container/run.sh     Qwen3.8-27B instead (~14.3 GB, 16 GB RAM, 96k default / CTX=128k; alias: MODEL=qwen)
 #   MODEL=inkling container/run.sh    Inkling 2 Mini instead (~13.3 GB, 16 GB RAM, 128k context; CTX works the same)
 #   MODEL=glimmer container/run.sh    Muse-Glimmer-1.5-30B 3.0 bpw instead (~16.3 GB, 16 GB RAM, 256k, 2 slots; alias:
@@ -21,8 +21,8 @@
 # qwen38, 128k for inkling and glimmer35), BATCH (requests decoded together; default 4 for qwen4, 3 for qwen38/inkling,
 # 2 for glimmer/glimmer35/nemochonk), VISION=0|1 (Qwen4, Muse-Glimmer and NemoChonk: vision tower on/off, default 1, off
 # in CTX=1m), DRAFT (Qwen4/Inkling: mtp|dflash2|none; Muse-Glimmer: dflash2|none; NemoChonk: mtp|mtp-d2|mtp-d1|dflash2|dflash2-bf16|none),
-# SPLIT (experts per layer kept on CPU: 0-255 for Qwen4 [default 128, 240 in CTX=1m]; 0-511 for NemoChonk [default 368,
-# 352 for CTX=128k]), CHUNK (NemoChonk prefill chunk size, 256-8192, default 2048), BALANCE=0|1 (NemoChonk heterogeneous
+# SPLIT (experts per layer kept on CPU: 0-255 for Qwen4 [default 128, 240 in CTX=1m]; 0-511 for NemoChonk [default 368;
+# pass CTX=128k SPLIT=352 explicitly for the faster 128k split]), CHUNK (NemoChonk prefill chunk size, 256-8192, default 2048), BALANCE=0|1 (NemoChonk heterogeneous
 # split balancing when expert stats exist, default 1), NGRAM_RAM=1 (Qwen4: load the n-gram table into system RAM instead
 # of reading it from disk; needs 48-64 GB RAM), PINNED=1 (Qwen4/NemoChonk: pinned host arena on bare-metal hosts;
 # default 0 uses MADV_HUGEPAGE hugepages, faster coding decode on stock kernels and container-safe), IMAGE (default below),
@@ -377,10 +377,10 @@ elif [ "$MODEL" = nemochonk ]; then
     if ! grep -qF turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3@e92fe3db7ecb052d952d619c8f533dbe530f6a40 "$nc/.download-complete" 2>/dev/null ||
        [ ! -f "$nc/config.json" ]; then
         free_gb=$(df -BG --output=avail "$MODELS" 2>/dev/null | tail -1 | tr -dc 0-9)
-        if [ -n "$free_gb" ] && [ "$free_gb" -lt 34 ]; then
-            echo "warning: ${free_gb} GB free in $MODELS; the NemoChonk download is about 31.7 GB (less if resuming)" >&2
+        if [ -n "$free_gb" ] && [ "$free_gb" -lt 36 ]; then
+            echo "warning: ${free_gb} GB free in $MODELS; the NemoChonk download is about 34.1 GB / 31.8 GiB (less if resuming)" >&2
         fi
-        echo "downloading NemoChonk-Nano-95B-A7B EXL3 SC2.60bpw into $MODELS (about 31.7 GB)"
+        echo "downloading NemoChonk-Nano-95B-A7B EXL3 SC2.60bpw into $MODELS (about 34.1 GB / 31.8 GiB)"
         "$CT" run --rm "${user_args[@]}" -v "$MODELS:/models" "$IMAGE" download nemochonk || die "the model download failed (rerun to resume)"
     fi
     if [ "${DRAFT:-}" = dflash2-bf16 ]; then

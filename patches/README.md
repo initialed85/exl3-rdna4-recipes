@@ -44,7 +44,7 @@ To isolate a regression, [retry with upstream kernel settings](../docs/troublesh
 ### Roofline GPU/CPU kernels, DFlash2 & Phase 5 hardening (`0014`–`0028`, `ba2aaf4c`)
 
 12. `0014` (`e4b16912`): NemoChonk DFlash2 (`no_rope_layers`, `WideResidual` `tap_mode="block_readout"`, `block_window`) and CPU MoE hot-poll.
-13. `0015` (`3c0a5c9f`): Zen 5 AVX-512 VBMI wide `m<=8` MoE microkernel (`57.2 GB/s` = `98.6%` DDR5 roof), vectorized `clamped_relu2`, persistent NT `StagePool`, and `act=6` fused streamed prefill (`3.62×` faster prefill).
+13. `0015` (`3c0a5c9f`): Zen 5 AVX-512 VBMI wide `m<=8` MoE microkernel (`57.2 GB/s` = `98.6%` DDR5 roof), vectorized `clamped_relu2`, persistent NT `StagePool`, and `act=6` fused streamed prefill (`3.60×` faster prefill vs stock `v1.7.5`).
 14. `0016` (`7c9e3b2c`): global-greedy heterogeneous per-layer GPU/CPU split (`EXL3_MOE_SPLIT_BALANCE=1`).
 15. `0017` (`ae1e9cfd`): fused `ext.clamped_relu2_mul` for `rows > 1` on shared/dense MLPs.
 16. `0018` (`bb4a45ea`): expand `exl3_rocm_moe_decode` to `S <= 256` and add native RDNA wave32 tiles to `exl3_moe_coop` (`565.5 GB/s` on Qwen4).

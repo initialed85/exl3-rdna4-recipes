@@ -26,7 +26,7 @@ logging:
 model:
   model_dir: /models
   # container/run.sh downloads it (setup/download_models.sh nemochonk): turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3
-  # at e92fe3db (~31.7 GB, Mistral 5 Ecosystem Open-Weight License)
+  # at e92fe3db (~34.1 GB / 31.8 GiB, Mistral 5 Ecosystem Open-Weight License)
   model_name: NemoChonk-Nano-95B-A7B-EXL3-SC2.60bpw
   backend: exllamav3
   # 256k shared Q4 KV cache (max_seq_len one 256-token page below cache_size). CTX=128k SPLIT=352 frees VRAM for 16

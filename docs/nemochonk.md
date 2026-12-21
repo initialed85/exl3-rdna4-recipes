@@ -4,7 +4,7 @@
 
 **NemoChonk-Nano-95B-A7B-Preview** (Mistral 5 Nano) is a 95.2B-total / 6.7B-active hybrid MoE multimodal reasoning model combining 3-stream WideResidual connections, Gated DeltaProduct linear attention, NoPE Sparse MQA, 512 routed experts per layer, an MTP head, and Pixtral Vision.
 
-In turboderp's self-calibrated **EXL3 `2.60 bpw`** quant (`0.0376` KLD, 31.7 GB), it fits cleanly on a single **16 GB RX 9070 XT** paired with **32 GB of host RAM** (`368/512` routed experts on the CPU at `256k` Q4 KV, or `352/512` at `128k`) with **zero allocator retries**. With our `v1.7.5` RDNA4 + Zen 5 AVX-512 patch stack, live TabbyAPI serving hits **118–129 tok/s** solo and **142–150 tok/s** across two concurrent slots, with **1,918–2,682 tok/s** prompt prefill (**3.62×** over stock `v1.7.5`).
+In turboderp's self-calibrated **EXL3 `2.60 bpw`** quant (`0.0376` KLD, 34.1 GB / 31.8 GiB), it fits cleanly on a single **16 GB RX 9070 XT** paired with **32 GB of host RAM** (`368/512` routed experts on the CPU at `256k` Q4 KV, or an explicit `CTX=128k SPLIT=352` override at `128k`) with **zero allocator retries**. With our `v1.7.5` RDNA4 + Zen 5 AVX-512 patch stack, live TabbyAPI serving hits **103–129 tok/s** solo / **139.6 tok/s** 2-slot at `256k` (**118–120 tok/s** solo / **142–150 tok/s** 2-slot at `128k SPLIT=352`), with **1,730–2,682 tok/s** prompt prefill (**3.60×** over stock `v1.7.5` `NO_DRAFT`).
 
 ---
 
@@ -12,7 +12,7 @@ In turboderp's self-calibrated **EXL3 `2.60 bpw`** quant (`0.0376` KLD, 31.7 GB)
 
 ### Container
 
-Downloads the 31.7 GB weights once into `~/.cache/exl3-rdna4/models` and serves `http://127.0.0.1:8096/v1` with no host ROCm or Python setup:
+Downloads the 34.1 GB (`31.8 GiB`) weights once into `~/.cache/exl3-rdna4/models` and serves `http://127.0.0.1:8096/v1` with no host ROCm or Python setup:
 
 ```bash
 # Default: 256k Q4 KV, 2 slots, SPLIT=368, adaptive MTP (dyn3 c=0.55), low effort default
@@ -29,7 +29,7 @@ From an existing clone, run `MODEL=nemochonk container/run.sh`. See [container/R
 After running the [host build steps](../README.md#host-install) (`v1.7.5` + TabbyAPI `d6c644d`), download the weights and launch:
 
 ```bash
-setup/download_models.sh nemochonk     # ~31.7 GB (MTP head + Pixtral vision included)
+setup/download_models.sh nemochonk     # ~34.1 GB / 31.8 GiB (MTP head + Pixtral vision included)
 serve/run_tabby_nemochonk.sh           # 256k shared, 2 slots, SPLIT=368 -> http://127.0.0.1:8096/v1
 ```
 
@@ -42,7 +42,7 @@ Stop any running TabbyAPI instance with `serve/stop_tabby.sh` first. Query the [
 | Variable | Behavior |
 |:---|:---|
 | `CTX` | `4k`–`1024k`. Default `256k` (`SPLIT=368`); use `CTX=128k SPLIT=352` for higher decode throughput. |
-| `SPLIT` | CPU experts per layer out of 512 (default `368` at 256k; `352` at 128k; `384`–`400` if sharing with a desktop). |
+| `SPLIT` | CPU experts per layer out of 512 (default `368`, even with `CTX=128k`; pass `CTX=128k SPLIT=352` explicitly for the faster 128k split, or `384`–`400` if sharing with a desktop). |
 | `CHUNK` | Prefill chunk size, `256`–`8192` (default `2048` → `~1,918 tok/s`; `CHUNK=4096` → `~2,390 tok/s` at 32k). |
 | `BATCH` | Concurrent slots sharing the KV cache (default `2`). |
 | `DRAFT` | `mtp` (default: `dyn3 c=0.55 + sparse_draft_head: 65536`), `mtp-d2` (fixed 2), `mtp-d1` (peak 2-slot concurrency), `dflash2` (local 4.0 bpw EXL3 requant), `dflash2-bf16` (1.84 GB BF16), or `none`. |
@@ -101,7 +101,7 @@ Three sequential 768-token streamed coding requests followed by two concurrent 7
 | Stock `v1.7.5` (`603c31c4`, `MTP d3`, `chunk=1024`) | 64.8 tok/s | 99.4 tok/s | 744 / 725 tok/s | 15,721 MiB |
 | **Patched `ba2aaf4c` (`NO_DRAFT`, `chunk=2048`)** | **90.7 tok/s** (`+50%`) | **134.2 tok/s** | **1,918 / 1,790 tok/s** | 14,804 MiB |
 | **Patched `ba2aaf4c` (`NO_DRAFT`, `chunk=4096`)** | — | — | **2,390 / 2,267 tok/s** | 15,186 MiB |
-| **Patched `ba2aaf4c` (`NO_DRAFT`, `chunk=8192`)** | — | — | **2,682 / 2,604 tok/s** (**3.62×**) | 15,454 MiB |
+| **Patched `ba2aaf4c` (`NO_DRAFT`, `chunk=8192`)** | — | — | **2,682 / 2,604 tok/s** (**3.60×**) | 15,454 MiB |
 | **Patched `ba2aaf4c` (`MTP dyn3 c=0.55 + sh64k`, `256k`)** | **110.8 tok/s** (`+71%`) | **144.7 tok/s** | 1,730 / 1,742 tok/s | 15,904 MiB |
 | **Patched `ba2aaf4c` (`MTP dyn3 c=0.55 + sh64k`, `128k`, `SPLIT=352`)** | **114.7 tok/s** | **147.0 tok/s** | — | 16,104 MiB |
 | **Patched `ba2aaf4c` (`MTP d1 + sh64k`, `128k`, `SPLIT=352`)** | 110.3 tok/s | **161.8 tok/s** | — | 16,082 MiB |
@@ -140,7 +140,7 @@ Both chips on the test machine are running at their measured physical roofs:
 
 - **RX 9070 XT GDDR6:** `565–587 GB/s` achieved against a `584.8 GB/s` raw read roof (**96.7–100%**), with steady-state kernel launches cut **40%** (`~1,100 → 660` launches/step) via single-launch fused-Hadamard GEMV, fused `WideResidual` sites, fused collect+RMSNorm, fused DS3 routing, specialized `128×64` Gated DeltaProduct direct scan (`2.81×` faster), and native wave32 `exl3_moe_coop`.
 - **Ryzen 7 9700X DDR5:** **`57.2 GB/s`** sustained in our AVX-512 VBMI `m<=8` MoE kernel against a `58.01 GB/s` STREAM roof (**98.6%**).
-- **The multi-row DDR5 verify wall:** with `368/512` experts on CPU, each extra verify row touches `~4.7` distinct CPU experts per layer (`~259 MB` DDR5 read = `+4.5 ms/row`). That is why adaptive short drafts (`MTP dyn3` or `DFlash2 dyn15 c=0.35`, averaging `~2` rows) reach `111–130 tok/s`, whereas static `d=8` hits a `36 ms` DDR5 wall (`54 tok/s`). Prefill amortizes the CPU weights once per chunk (`chunk=2048–8192`), which is why prefill jumps **3.62×** to **`2,682 tok/s`**.
+- **The multi-row DDR5 verify wall:** with `368/512` experts on CPU, each extra verify row touches `~4.7` distinct CPU experts per layer (`~259 MB` DDR5 read = `+4.5 ms/row`). That is why adaptive short drafts (`MTP dyn3` or `DFlash2 dyn15 c=0.35`, averaging `~2` rows) reach `111–130 tok/s`, whereas static `d=8` hits a `36 ms` DDR5 wall (`54 tok/s`). Prefill amortizes the CPU weights once per chunk (`chunk=2048–8192`), which is why prefill jumps **3.60×** over stock `v1.7.5` to **`2,682 tok/s`**.
 
 Going much past `~130 tok/s` solo on this 95B model requires either `>24 GB` VRAM (to hold all 512 experts on GPU) or higher-bandwidth host RAM (quad/octa-channel DDR5).
 

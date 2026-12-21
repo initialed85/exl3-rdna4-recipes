@@ -29,7 +29,7 @@
 #   setup/download_models.sh glimmer-main / glimmer35-main  the 3.0 / 3.5 bpw main model only (for DRAFT=none)
 #   setup/download_models.sh glimmer-draft  the Muse-Glimmer DFlash2 drafter only
 #   setup/download_models.sh nemochonk      NemoChonk-Nano-95B-A7B-Preview EXL3 SC2.60bpw (turboderp's self-calibrated
-#                                           2.60 bpw quant, 31.7 GB: 0.0376 KLD, Pixtral vision + MTP head included)
+#                                           2.60 bpw quant, 34.1 GB / 31.8 GiB: 0.0376 KLD, Pixtral vision + MTP head included)
 #   setup/download_models.sh nemochonk-draft  TensorFold's BF16 DFlash2 drafter for NemoChonk (1.84 GB, into DRAFT_DIR;
 #                                             run setup/requant_draft.sh nemochonk to convert to 4.0 bpw EXL3, ~634 MB)
 set -euo pipefail
@@ -148,7 +148,7 @@ glimmer_draft() {
         "$DRAFT_DIR/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed"
 }
 nemochonk() {
-    # turboderp's self-calibrated 2.60 bpw EXL3 quant of mistralai/NemoChonk-Nano-95B-A7B-Preview (0.0376 KLD, 31.7 GB;
+    # turboderp's self-calibrated 2.60 bpw EXL3 quant of mistralai/NemoChonk-Nano-95B-A7B-Preview (0.0376 KLD, 34.1 GB / 31.8 GiB;
     # Mistral 5 Ecosystem Open-Weight License), pinned to the tested commit. Ships chat_template.jinja, Pixtral vision,
     # and the MTP head; serve/config.nemochonk.yml selects serve/templates/nemochonk-low-default.jinja so reasoning_effort
     # defaults to "low" instead of upstream "high".

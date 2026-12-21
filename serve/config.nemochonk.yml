@@ -31,7 +31,7 @@ logging:
 
 model:
   model_dir: ../models
-  # setup/download_models.sh nemochonk: turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 at e92fe3db (~31.7 GB,
+  # setup/download_models.sh nemochonk: turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 at e92fe3db (~34.1 GB / 31.8 GiB,
   # Mistral 5 Ecosystem Open-Weight License)
   model_name: NemoChonk-Nano-95B-A7B-EXL3-SC2.60bpw
   backend: exllamav3

@@ -4,7 +4,7 @@
 
 **The fastest way to run NemoChonk-Nano-95B, Qwen4, Muse-Glimmer-1.5, Qwen3.8, and Inkling locally on a 16 GB AMD RX 9070 XT.**
 
-Native **1M context**, **DFlash2** & adaptive **MTP** speculative decoding, vision, and tool calling — up to **4.82×** faster decode and **3.62×** faster prefill than stock ExLlamaV3.<br>
+Native **1M context**, **DFlash2** & adaptive **MTP** speculative decoding, vision, and tool calling — up to **4.82×** faster decode and **3.60×** faster prefill than stock ExLlamaV3.<br>
 Runs on **Linux** (Docker, Podman, or host) and **Windows 11 (WSL2)**.
 
 [Quick start](#quick-start) · [Models](#models) · [Speedups](#speedups) · [Windows 11](#windows-11-wsl2) · [Docs](#docs)
@@ -101,7 +101,7 @@ Measured on a single 16 GB RX 9070 XT (`gfx1201`; RX 9070 shares `gfx1201`) with
 
 | Model | Context | Code (solo / batched) | Prefill | RAM | Platforms |
 |:---|---:|---:|---:|---:|:---|
-| **[NemoChonk-Nano-95B](docs/nemochonk.md)** | 256k · 2 slots | **118–129** / **142–150** tok/s | 1,918–2,682 tok/s | 32 GB | Linux |
+| **[NemoChonk-Nano-95B](docs/nemochonk.md)** | 128k–256k · 2 slots | **103–129** / **140** (`142–150` at 128k) tok/s | 1,730–2,682 tok/s (`NO_DRAFT` peak) | 32 GB | Linux |
 | **[Qwen4-35B-A3B](docs/qwen4.md)** | 256k · 4 slots | **158–180** / **226–252** tok/s | 2,632–3,186 tok/s | 32 GB | Linux |
 | **[Qwen4 native 1M](docs/qwen4.md#native-1m-scaling)** | 1M · 1 slot | **98.2** tok/s | 1,880 tok/s | 32 GB | Linux |
 | **[Muse-Glimmer-1.5 (3.0 bpw)](docs/glimmer.md)** | 256k · 2 slots | **128.2** / **207.5** tok/s | 1,223–2,133 tok/s | 16 GB | Linux · WSL2 (128k) |
@@ -121,7 +121,7 @@ Direct ExLlamaV3 A/B on RX 9070 XT + Ryzen 7 9700X (ROCm 7.2, Q4 KV):
 
 | Model | Stock upstream | + RDNA4 & Zen 5 patches | Gain |
 |:---|---:|---:|---:|
-| **NemoChonk-Nano-95B** (decode `MTP` / prefill `32k`) | 64.8 / 744 tok/s (`v1.7.5`) | **110.8** (`118–129` live) / **2,682** tok/s | **+71%** / **3.62×** |
+| **NemoChonk-Nano-95B** (`MTP` decode / `NO_DRAFT` 32k prefill) | 64.8 / 744 tok/s (`v1.7.5`) | **110.8** (`103–129` live) / **2,682** tok/s | **+71%** / **3.60×** |
 | **Qwen4-35B-A3B** (`bs=1` / `bs=4`, dynamic) | 107.6 / 149.8 tok/s (`7c6c5b1f`) | **137.5–138.9** / **197.7–209.0** tok/s | **+29%** / **+32%** |
 | **Muse-Glimmer-1.5** (`3.5 bpw`, `bs=1` / `bs=2`) | 17.3 / 27.8 tok/s (`7c6c5b1f`) | **83.2** / **118.8–135.2** tok/s | **4.82×** / **4.27×** |
 
@@ -130,7 +130,7 @@ At **native 1M context**, Qwen4 holds **1,880 tok/s** prefill at `1,032k` (~9m 1
 <details><summary>What the 28-commit RDNA4 &amp; Zen 5 patch stack adds</summary>
 
 - **GPU roofline kernels (`96–100%` GDDR6 roof, `-40%` launches)** — `gfx12` WMMA multi-row GEMV (integer & half-integer `1.5/2.5/3.5 bpw`), single-launch fused-Hadamard GEMV, native wave32 `exl3_moe_coop` (`565.5 GB/s`), `128×64` Gated DeltaProduct direct scan (`2.81×`), fused `WideResidual` sites & collect+RMSNorm, fused DS3 routing, 32-row graphed `GatedMLP`, and split-decode Q4W tuning.
-- **Zen 5 AVX-512 CPU MoE & prefill (`98.6%` DDR5 roof)** — `57.2 GB/s` AVX-512 VBMI wide `m<=8` microkernel, vectorized `clamped_relu2`, persistent NT `StagePool`, `act=6` fused streamed prefill (`3.62×` faster prefill), early CPU-split issue, and global-greedy heterogeneous per-layer GPU/CPU split (`EXL3_MOE_SPLIT_BALANCE=1`).
+- **Zen 5 AVX-512 CPU MoE & prefill (`98.6%` DDR5 roof)** — `57.2 GB/s` AVX-512 VBMI wide `m<=8` microkernel, vectorized `clamped_relu2`, persistent NT `StagePool`, `act=6` fused streamed prefill (`3.60×` faster prefill), early CPU-split issue, and global-greedy heterogeneous per-layer GPU/CPU split (`EXL3_MOE_SPLIT_BALANCE=1`).
 - **DFlash2 & safety hardening** — NemoChonk `block_readout` / `no_rope_layers` DFlash2 support (plus `4.0 bpw` EXL3 drafter requant: `-1.18 GiB` VRAM, `+19.6%` faster than BF16), bit-exact multi-row fused RMSNorm (`144/144`), abort-safe CPU-split rings & CUDA-memops watchdog, and `721` targeted + `1,161` suite tests green.
 
 </details>
@@ -141,7 +141,7 @@ At **native 1M context**, Qwen4 holds **1,880 tok/s** prefill at `1,032k` (~9m 1
 
 | Guide | Covers |
 |:---|:---|
-| [NemoChonk-Nano-95B](docs/nemochonk.md) | #1 quality flagship, `reasoning_effort="low"` guardrail, 3.62× prefill, DFlash2 4.0 bpw |
+| [NemoChonk-Nano-95B](docs/nemochonk.md) | #1 quality flagship, `reasoning_effort="low"` guardrail, 3.60× prefill, DFlash2 4.0 bpw |
 | [Qwen4](docs/qwen4.md) | 256k daily driver, native 1M scaling, desktop sharing, Radiance comparison |
 | [Muse-Glimmer-1.5](docs/glimmer.md) | 3.0 vs 3.5 bpw, benchmarks, 4.82× breakdown |
 | [16 GB RAM models](docs/models.md) | Qwen3.8-27B & Inkling 2 Mini tuning, GPQA Diamond |

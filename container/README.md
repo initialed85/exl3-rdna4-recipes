@@ -67,7 +67,7 @@ DRAFT=mtp container/run.sh             # built-in 3-bit MTP head (no drafter dow
 PINNED=1 container/run.sh              # pinned expert arena (faster prefill, slower code decode; bare-metal hosts)
 
 # Flagship quality (32 GB RAM)
-MODEL=nemochonk container/run.sh       # NemoChonk-Nano-95B-A7B EXL3 2.60 bpw (~31.7 GB, 256k, 2 slots, MTP dyn3)
+MODEL=nemochonk container/run.sh       # NemoChonk-Nano-95B-A7B EXL3 2.60 bpw (~34.1 GB, 256k, 2 slots, MTP dyn3)
 MODEL=nemochonk CTX=128k SPLIT=352 container/run.sh  # faster 128k profile (118-120 tok/s solo / 142-150 2-slot live)
 
 # Other profiles (16 GB RAM)
@@ -94,7 +94,7 @@ Models download into `~/.cache/exl3-rdna4/models` (`MODELS` changes the path), a
 | `BATCH` | Decode requests together. Defaults to 4 for Qwen4, 2 for Muse-Glimmer and NemoChonk, and 3 for the other models, or 1 at native 1M. |
 | `VISION` | Qwen4, Muse-Glimmer and NemoChonk vision tower, on (`1`) by default and off (`0`) at native 1M. |
 | `DRAFT` | `mtp` / `none` on Qwen4, `mtp` on Inkling, `none` on Muse-Glimmer, or `mtp` (default) / `mtp-d2` / `mtp-d1` / `dflash2` / `dflash2-bf16` / `none` on NemoChonk. |
-| `SPLIT` | CPU experts per layer: 0–255 for Qwen4 (default 128 at 256k, 240 at 1M) or 0–511 for NemoChonk (default 368 at 256k, 352 at 128k). |
+| `SPLIT` | CPU experts per layer: 0–255 for Qwen4 (default 128 at 256k, 240 at 1M) or 0–511 for NemoChonk (default 368; pass `CTX=128k SPLIT=352` explicitly for the faster 128k split). |
 | `CHUNK` / `BALANCE` | NemoChonk prefill chunk size (`256`–`8192`, default `2048`) and heterogeneous split balancing (`0` or `1`, default `1`). |
 | `PINNED` | Set `1` for a pinned Qwen4 or NemoChonk expert arena. Default `0`. |
 | `NGRAM_RAM` | Set `1` to load the Qwen4 n-gram table into RAM. Failed on 32 GB, estimated 48–64 GB untested. |

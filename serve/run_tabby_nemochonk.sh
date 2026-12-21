@@ -3,7 +3,7 @@
 # 0.0376 KLD) with adaptive MTP drafting (`MTP dyn3 c=0.55 + sparse_draft_head: 65536`), Pixtral vision in host RAM,
 # 256k Q4 KV cache, up to 2 concurrent requests, and 368 of each layer's 512 routed experts on the CPU (unpinned
 # MADV_HUGEPAGE). Defaults `reasoning_effort` to `"low"` via serve/templates/nemochonk-low-default.jinja (prevents
-# upstream `"high"` overthink truncation). Download the weights first (~31.7 GB): setup/download_models.sh nemochonk.
+# upstream `"high"` overthink truncation). Download the weights first (~34.1 GB / 31.8 GiB): setup/download_models.sh nemochonk.
 #
 #   serve/run_tabby_nemochonk.sh                      http://127.0.0.1:8096/v1 (256k shared, 2 slots, SPLIT=368, MTP dyn3)
 #   CTX=128k SPLIT=352 serve/run_tabby_nemochonk.sh   faster 128k profile (118-120 tok/s solo / 142-150 2-slot live)
@@ -152,7 +152,7 @@ if [ -z "${NEMOCHONK_CONFIG:-}" ]; then
     mdir=$(sed -n 's/^  model_dir: //p' "$CONFIG" | head -1) mname=$(sed -n 's/^  model_name: //p' "$CONFIG" | head -1)
     [ -n "$mdir" ] && [ -n "$mname" ] || die "$CONFIG has no model_dir / model_name lines"
     [ "${mdir#/}" != "$mdir" ] || mdir=$TABBY_TREE/$mdir
-    [ -f "$mdir/$mname/config.json" ] || die "no $mdir/$mname/config.json; run setup/download_models.sh nemochonk (~31.7 GB)"
+    [ -f "$mdir/$mname/config.json" ] || die "no $mdir/$mname/config.json; run setup/download_models.sh nemochonk (~34.1 GB / 31.8 GiB)"
     case ${DRAFT:-} in
         '') mode=$(sed -n 's/^  draft_mode: //p' "$CONFIG" | head -1) dname=$(sed -n 's/^  draft_model_name: //p' "$CONFIG" | head -1) ;;
         dflash2) mode=model dname=NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw ;;
