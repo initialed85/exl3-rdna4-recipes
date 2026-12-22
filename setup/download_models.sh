@@ -1,5 +1,6 @@
 #!/bin/bash
-# Download the models into models/ (or MODELS_DIR; the DFlash2 drafts into DRAFT_DIR, default the same). Uses the `hf`
+# Download the models into models/ (or MODELS_DIR; the DFlash2 drafts into DRAFT_DIR, default MODELS_DIR/draft, the
+# same layout the container uses). Uses the `hf`
 # CLI from huggingface_hub (in the venv).
 #
 #   setup/download_models.sh            Qwen4-35B-A3B EXL3 3.65 bpw (turboderp's 3.65bpw_h5_ng8 quant, 38.8 GB:
@@ -35,7 +36,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MODELS_DIR=${MODELS_DIR:-models}
-DRAFT_DIR=${DRAFT_DIR:-$MODELS_DIR}
+DRAFT_DIR=${DRAFT_DIR:-$MODELS_DIR/draft}
 VENV=${VENV:-$ROOT/.venv}
 [ -x "$VENV/bin/hf" ] && export PATH="$VENV/bin:$PATH"
 command -v hf >/dev/null || { echo "hf CLI not found; run setup/make_venv.sh first or pip install huggingface_hub" >&2; exit 1; }
@@ -71,10 +72,10 @@ draft() {
 draft_bf16() {
     # The DFlash2 draft (inco.ai / z-lab, Apache-2.0; mirrored at z-lab/Qwen3.8-27B-DFlash2), at the revision we converted
     hf download incoai/Qwen3.8-27B-DFlash2 --revision 015e795645c74b1a0eeef3b570031fb62e769bc5 \
-        --local-dir "$MODELS_DIR/Qwen3.8-27B-DFlash2-bf16"
+        --local-dir "$DRAFT_DIR/Qwen3.8-27B-DFlash2-bf16"
 }
 draft_mia() {
-    hf download Mia-AiLab/Qwen3.8-27B-DFlash2-EXL3-5.0bpw --local-dir "$MODELS_DIR/Qwen3.8-27B-DFlash2-EXL3-5.0bpw"
+    hf download Mia-AiLab/Qwen3.8-27B-DFlash2-EXL3-5.0bpw --local-dir "$DRAFT_DIR/Qwen3.8-27B-DFlash2-EXL3-5.0bpw"
 }
 main_25() {
     # Branch 2.50bpw (commit 0cd1091272291d008e06976acb81e25946cdc767 when tested)
@@ -93,7 +94,7 @@ inkling_draft() {
 inkling_draft_bf16() {
     # inco.ai's DFlash2 drafter for Inkling 2 Mini (Apache-2.0), at the revision we converted
     hf download incoai/Inkling-2-Mini-DFlash2 --revision 4f9088ea66c21f2b99ed657d1941c306b03e84d2 \
-        --local-dir "$MODELS_DIR/Inkling-2-Mini-DFlash2-bf16"
+        --local-dir "$DRAFT_DIR/Inkling-2-Mini-DFlash2-bf16"
 }
 qwen4() {
     # turboderp's 3.65 bpw self-calibrated quant of Qwen/Qwen4-35B-A3B (branch 3.65bpw_h5_ng8: 5-bit head, 6-bit vision,
@@ -138,7 +139,7 @@ glimmer() {
         "$MODELS_DIR/Muse-Glimmer-1.5-30B-EXL3-3.0bpw"
 }
 glimmer35() {
-    fetch Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw fc30e5bec0d2a1a20648b60570e688f458f107f2 \
+    fetch Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw d00b6ecb8ef7fad9ada650671b599b413d61cd92 \
         "$MODELS_DIR/Muse-Glimmer-1.5-30B-EXL3-3.5bpw"
 }
 glimmer_draft() {

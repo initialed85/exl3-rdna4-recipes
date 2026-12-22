@@ -68,7 +68,7 @@ draft_model:
   # looped layers natively (upstreamed from our earlier patch). 0.60 GB on disk, about 330 MiB more VRAM than the MTP head.
   # DRAFT=mtp serve/run_tabby_inkling.sh goes back to the MTP head (draft_mode: mtp, 5 tokens, 16-row ceiling).
   draft_mode: model
-  draft_model_dir: ../models
+  draft_model_dir: ../models/draft
   draft_model_name: Inkling-2-Mini-DFlash2-EXL3-8.0bpw
   draft_cache_mode: Q4
   # 7 drafted tokens per step (the drafter's block of 8), but at most 16 rows per step over all requests, so three

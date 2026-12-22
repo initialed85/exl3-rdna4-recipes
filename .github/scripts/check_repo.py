@@ -31,7 +31,7 @@ for name in subprocess.check_output(["git", "ls-files", "*.md"], text=True).spli
 
 # Settings the container changes on purpose: paths, and a server without a key that is only published on 127.0.0.1
 EXPECTED = {"network.host", "network.disable_auth", "network.allowed_origins", "network.disable_fetch_requests",
-            "logging.log_auth_keys", "model.model_dir", "draft_model.draft_model_dir"}
+            "logging.log_auth_keys", "network.port", "model.model_dir", "draft_model.draft_model_dir"}
 
 
 def settings(path):

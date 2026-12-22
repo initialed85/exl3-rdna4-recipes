@@ -3,7 +3,7 @@
 # the name from before the repo was renamed to exl3-rdna4-recipes, so existing installs update in place) and starts
 # container/run.sh, which downloads the model once and serves http://127.0.0.1:8096/v1.
 #
-#   curl -fsSL https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.sh | bash   Qwen4-35B-A3B (~39.6 GB, 256k; 32 GB RAM, SSD)
+#   curl -fsSL https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.sh | bash   Qwen4-35B-A3B (~39.6 GB, 256k; 32 GB RAM, SSD)
 #   curl -fsSL .../install.sh | CTX=1m bash          Qwen4-35B-A3B native 1M context preset (1024k, BATCH=1, SPLIT=240, VISION=0)
 #   curl -fsSL .../install.sh | MODEL=qwen38 bash    Qwen3.8-27B (~14.3 GB, 16 GB RAM; alias: MODEL=qwen)
 #   curl -fsSL .../install.sh | MODEL=inkling bash   Inkling 2 Mini (~13.3 GB, 16 GB RAM, 128k)
@@ -18,7 +18,7 @@ set -euo pipefail
 # Everything runs from main, called on the last line, so a download cut short runs nothing
 main() {
     local dir=${EXL3_RECIPE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/exl3-rdna4-recipe}
-    local url=https://github.com/parth-thakre/exl3-rdna4-recipes
+    local url=https://github.com/initialed85/exl3-rdna4-recipes
     if [ -d "$dir/.git" ]; then
         git -C "$dir" pull -q --ff-only || echo "install.sh: couldn't update $dir (local changes?); using it as it is" >&2
     elif command -v git >/dev/null; then

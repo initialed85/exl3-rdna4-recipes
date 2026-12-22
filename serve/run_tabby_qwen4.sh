@@ -148,8 +148,8 @@ if [ -z "${QWEN4_CONFIG:-}" ]; then
         ddir=$(sed -n 's/^  draft_model_dir: //p' "$CONFIG" | head -1) dname=$(sed -n 's/^  draft_model_name: //p' "$CONFIG" | head -1)
         [ -n "$ddir" ] && [ -n "$dname" ] || die "$CONFIG has no draft_model_dir / draft_model_name lines"
         [ "${ddir#/}" != "$ddir" ] || ddir=$TABBY_TREE/$ddir
-        [ -f "$ddir/$dname/config.json" ] ||
-            die "no $ddir/$dname/config.json (the DFlash2 drafter); run setup/download_models.sh qwen4 (qwen4-draft fetches only the drafter), or use the MTP head (DRAFT=mtp)"
+        [ -f "$ddir/$dname/config.json" ] && compgen -G "$ddir/$dname/*.safetensors" >/dev/null ||
+            die "no $ddir/$dname/config.json or *.safetensors (the DFlash2 drafter); run setup/download_models.sh qwen4 (qwen4-draft fetches only the drafter), or use the MTP head (DRAFT=mtp)"
     fi
 fi
 

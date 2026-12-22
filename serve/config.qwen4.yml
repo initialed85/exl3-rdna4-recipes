@@ -18,17 +18,17 @@
 # in use). Next to a heavier desktop (~1.9 GB), SPLIT=128 doesn't load: SPLIT=144 (12,910 MiB) or SPLIT=160 (11,996
 # MiB) does (serve/run_tabby_qwen4.sh, SPLIT=<n>).
 network:
-  # Local only; see config.example.yml for reaching it over Tailscale.
-  host: 127.0.0.1
-  port: 8096
-  # TabbyAPI writes a random key to tabbyAPI/api_tokens.yml on first start. Send it as `Authorization: Bearer <key>`.
+  host: 0.0.0.0
+  port: 8088
+  # API key is in tabbyAPI/api_tokens.yml (`api_key: Password1`); send it as `Authorization: Bearer Password1`.
   disable_auth: false
+  allowed_origins: ["*"]
   api_servers: ["OAI"]
 
 logging:
   log_prompt: false
-  log_generation_params: false
-  log_requests: false
+  log_generation_params: true
+  log_requests: true
   # Don't print the API and admin keys at startup, so server logs can be shared.
   log_auth_keys: false
 
@@ -37,6 +37,9 @@ model:
   # setup/download_models.sh qwen4: turboderp/Qwen4-35B-A3B-exl3, branch 3.65bpw_h5_ng8 at 4e07bf6 (Apache-2.0)
   model_name: Qwen4-35B-A3B-EXL3-3.65bpw
   backend: exllamav3
+  # Fallback sampling from the model's generation_config.json when a request omits it: temperature 1.0, top_p 0.95,
+  # top_k 20. Request parameters still take precedence.
+  use_generation_config: true
   # The cache holds 262,144 tokens; one request can use 261,888 of them (a 256-token page less: config.example.yml
   # says why). Only 10 of the 40 layers keep keys and values (the other 30 are Gated DeltaNet, with a fixed-size
   # state), a quarter of the cache attention in every layer would need. CTX=<n>k serve/run_tabby_qwen4.sh for another
@@ -55,18 +58,24 @@ model:
   # Routed experts per MoE layer kept in system RAM and run on the CPU, out of 256. Each 16 more frees about 830-910 MiB
   # of VRAM and costs some decode speed (one 600-token greedy coding prompt: 147.3 / 131.3 / 120.2 tok/s at 128 / 144 /
   # 160; four at once: 224.1 / 194.9 / 174.8 combined). With ~1.9 GB of VRAM already in use, 144 and 160 load and pass
-  # and 128 doesn't. Fewer than 128 (SPLIT=96) was only tested on the earlier 3.05 bpw quant; SPLIT=0 doesn't fit in
-  # 16 GB. SPLIT=<n> serve/run_tabby_qwen4.sh for another count.
-  cpu_moe_split_experts: 128
+  # and 128 doesn't. SPLIT=0 doesn't fit in 16 GB. SPLIT=<n> serve/run_tabby_qwen4.sh for another count.
+  # 96 + 6 threads is for the 6-core Ryzen 5 5600X (Zen 3, no AVX-512: the CPU MoE tier benchmark picks avx2 at
+  # ~14.5 GB/s, ~17.0 GB/s on 6 threads). There SPLIT=128 is CPU-bound (~38 ms/step, ~60-110 tok/s depending on
+  # draft acceptance); SPLIT=96 gets to the ~24-26 ms/step GPU floor (~1.4-1.5x faster decode) and loads at ~14.8
+  # GiB. On an AVX-512 8-core (Ryzen 7 9700X, ~57 GB/s) 128 stays GPU-bound and is the better default.
+  cpu_moe_split_experts: 96
   # Unpinned (MADV_HUGEPAGE) host arena by default: on stock Linux kernels (shmem_enabled=never, THP=madvise), this gives
   # the CPU MoE kernels 2 MB hugepages and decodes coding prompts faster than the pinned arena (SPLIT=128, six greedy
   # coding prompts through the API: 127.3 vs 95.2 tok/s alone, 213.0 vs 172.0 combined for four), and avoids container
   # memlock limits. Set PINNED=1 on a bare-metal host if prefill speed matters more (33k-token needles prefilled at
   # 1,642-1,849 tok/s against 1,363-1,546 with PINNED=0; +31-34% at 14k-112k on the earlier 3.05 bpw quant).
   cpu_moe_pinned_arena: false
-  # CPU threads for the offloaded experts (cpu_moe_threads) is left unset on purpose: ExLlamaV3 then uses
-  # EXL3_MOE_CPU_THREADS if set, else every physical core but one, which it keeps for TabbyAPI's own process (7 on
-  # an 8-core Ryzen 7 9700X, 5 on a 6-core Ryzen 5). Add cpu_moe_threads: <n> here to pin a count.
+  # CPU threads for the offloaded experts. ExLlamaV3's default is every physical core but one (7 on an 8-core Ryzen 7
+  # 9700X, 5 on a 6-core Ryzen 5) unless EXL3_MOE_CPU_THREADS is set. On the 6-core 5600X using all 6 threads measured
+  # ~17.0 GB/s against ~14.5 GB/s on 5 in the CPU MoE tier benchmark and trimmed decode from ~27 to ~26 ms/step at
+  # SPLIT=96 (and ~38 to ~30 ms/step at SPLIT=128). Drop this line (or lower it) if TabbyAPI's GPU submit thread
+  # noticeably starves.
+  cpu_moe_threads: 6
   # Whole-layer offload instead of the split above; the two can't be combined, so this keeps one in config.yml out.
   cpu_moe_offload_layers: 0
   # The n-gram embedding table (20.8 GB, 8-bit) is read from disk per token. true loads it into system RAM instead,
@@ -97,7 +106,7 @@ draft_model:
   # DRAFT=mtp serve/run_tabby_qwen4.sh goes back to the model's own MTP head (draft_mode: mtp, 2 tokens, no row
   # ceiling), and DRAFT=none turns drafting off (draft_mode: disabled).
   draft_mode: model
-  draft_model_dir: ../models
+  draft_model_dir: ../models/draft
   draft_model_name: Qwen4-35B-A3B-DFlash2-bf16
   draft_cache_mode: Q4
   # 7 drafted tokens per step (the drafter's block of 8), but at most 16 rows per step over all requests, so two

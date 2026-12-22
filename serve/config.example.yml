@@ -13,8 +13,8 @@ network:
 
 logging:
   log_prompt: false
-  log_generation_params: false
-  log_requests: false
+  log_generation_params: true
+  log_requests: true
 
 model:
   model_dir: ../models
@@ -25,8 +25,8 @@ model:
   # itself or a light desktop: it passes with ~1.1 GB in use and doesn't load with ~1.9 GB.
   # max_seq_len is one 256-token page under cache_size: ExLlamaV3 counts the cache in pages and refuses a request
   # that fills the whole window when the two are equal.
-  max_seq_len: 98048
-  cache_size: 98304
+  max_seq_len: 130816
+  cache_size: 131072
   cache_mode: Q4
   gpu_split_auto: true
   autosplit_reserve: [768]
@@ -47,7 +47,7 @@ model:
 
 draft_model:
   draft_mode: model
-  draft_model_dir: ../models
+  draft_model_dir: ../models/draft
   # 3.0 bpw requant of incoai/Qwen3.8-27B-DFlash2 (setup/requant_draft.sh). Same speed as the 5.0 bpw quant, 0.89 vs 1.4 GB.
   # With Mia-AiLab's 5.0 bpw draft instead, use Qwen3.8-27B-DFlash2-EXL3-5.0bpw and lower max_seq_len/cache_size.
   draft_model_name: Qwen3.8-27B-DFlash2-EXL3-3.0bpw

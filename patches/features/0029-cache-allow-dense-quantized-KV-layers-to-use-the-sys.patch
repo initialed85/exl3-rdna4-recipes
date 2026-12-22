@@ -1,0 +1,128 @@
+From 6329d38ffc55067728cee660c9ee24e9b0317132 Mon Sep 17 00:00:00 2001
+From: ci <ci@localhost>
+Date: Tue, 22 Dec 2026 20:12:19 +0800
+Subject: [PATCH] cache: allow dense quantized K/V layers to use the system-RAM
+ mapped arena
+
+---
+ exllamav3/cache/quant.py | 56 +++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 50 insertions(+), 6 deletions(-)
+
+diff --git a/exllamav3/cache/quant.py b/exllamav3/cache/quant.py
+index af510d5b..065b0615 100644
+--- a/exllamav3/cache/quant.py
++++ b/exllamav3/cache/quant.py
+@@ -3,7 +3,7 @@ from typing_extensions import override
+ import torch
+ from ..constants import PAGE_SIZE
+ from ..model import Config
+-from .cache import CacheLayer
++from .cache import CacheLayer, alloc_sysmem_views
+ from typing import TYPE_CHECKING
+ from exllamav3.ext import exllamav3_ext as ext
+ if TYPE_CHECKING:
+@@ -12,6 +12,13 @@ import numpy as np
+ 
+ class CacheLayer_quant(CacheLayer):
+ 
++    @classmethod
++    def can_sysmem(cls, attention) -> bool:
++        # Dense quantized K/V can live in the same mapped pinned host arena as the sparse
++        # cache layers (alloc_sysmem_views). Enabled per layer by Cache's sysmem budget
++        # (--cache_sysmem_layers / TabbyAPI sparse_kv_sysmem_layers / EXL3_SPARSE_KV_SYSMEM).
++        return attention is not None and getattr(attention, "num_kv_heads", 0) > 0
++
+     def __init__(
+         self,
+         config: Config | None,
+@@ -21,6 +28,7 @@ class CacheLayer_quant(CacheLayer):
+         k_bits: int,
+         v_bits: int,
+         compand_a: float = 0.0,
++        sysmem: bool = False,
+     ):
+         super().__init__(config, attention, cache_id, max_num_tokens)
+         self.compand_a = compand_a
+@@ -41,6 +49,9 @@ class CacheLayer_quant(CacheLayer):
+         self.qshape_v = ((max_num_tokens // PAGE_SIZE, PAGE_SIZE, self.token_dim // 32 * v_bits) if attention else None)
+         self.qshape_s = ((max_num_tokens // PAGE_SIZE, PAGE_SIZE, self.token_dim // 32) if attention else None)
+ 
++        self.sysmem = bool(sysmem) and attention is not None and self.can_sysmem(attention)
++        self._sysmem_arena = None
++        self._sysmem_host_slices = []
+         self.qk = None
+         self.qv = None
+         self.sk = None
+@@ -48,13 +59,37 @@ class CacheLayer_quant(CacheLayer):
+         self.device = None
+ 
+ 
++    def _kv_sysmem_specs(self):
++        if not self.shape:
++            return []
++        return [
++            (self.qshape_k, torch.int),
++            (self.qshape_v, torch.int),
++            (self.qshape_s, torch.half),
++            (self.qshape_s, torch.half),
++        ]
++
++
+     @override
+     def alloc(self, device: torch.device):
+-        self.device = device
+-        self.qk = torch.zeros(self.qshape_k, dtype = torch.int, device = device) if self.shape else None
+-        self.qv = torch.zeros(self.qshape_v, dtype = torch.int, device = device) if self.shape else None
+-        self.sk = torch.zeros(self.qshape_s, dtype = torch.half, device = device) if self.shape else None
+-        self.sv = torch.zeros(self.qshape_s, dtype = torch.half, device = device) if self.shape else None
++        self.free()
++        try:
++            self.device = device
++            if self.sysmem and self.shape:
++                self._sysmem_arena, self._sysmem_host_slices, views = alloc_sysmem_views(
++                    self._kv_sysmem_specs(),
++                    device,
++                    what = f"Dense quant KV cache (layer {getattr(self.attention, 'layer_idx', '?')})",
++                )
++                self.qk, self.qv, self.sk, self.sv = views
++            else:
++                self.qk = torch.zeros(self.qshape_k, dtype = torch.int, device = device) if self.shape else None
++                self.qv = torch.zeros(self.qshape_v, dtype = torch.int, device = device) if self.shape else None
++                self.sk = torch.zeros(self.qshape_s, dtype = torch.half, device = device) if self.shape else None
++                self.sv = torch.zeros(self.qshape_s, dtype = torch.half, device = device) if self.shape else None
++        except BaseException:
++            self.free()
++            raise
+ 
+ 
+     @override
+@@ -64,6 +99,10 @@ class CacheLayer_quant(CacheLayer):
+         self.qv = None
+         self.sk = None
+         self.sv = None
++        self._sysmem_host_slices = []
++        if self._sysmem_arena is not None:
++            self._sysmem_arena.close()
++            self._sysmem_arena = None
+ 
+ 
+     def get_qkv(self):
+@@ -135,6 +174,10 @@ class CacheLayer_quant(CacheLayer):
+ 
+     @override
+     def storage_size(self):
++        if self.sysmem:
++            # Backing storage is in host RAM (zero-copy views), so it does not count against VRAM
++            # planning / autosplit.
++            return 0
+         return (
+             np.prod(self.qshape_k) * torch.int.itemsize +
+             np.prod(self.qshape_v) * torch.int.itemsize +
+@@ -156,5 +199,6 @@ class CacheLayer_quant(CacheLayer):
+                 "max_num_tokens": self.max_num_tokens,
+                 "k_bits": self.k_bits,
+                 "v_bits": self.v_bits,
++                "sysmem": self.sysmem,
+             }
+         }
+\ No newline at end of file

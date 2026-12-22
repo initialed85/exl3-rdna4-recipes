@@ -8,15 +8,15 @@ network:
   disable_auth: true
   # No browser origins: with auth off, the default ["*"] lets any web page open on this machine use the API.
   # Add your own frontend here if it calls the API from the browser (e.g. ["http://localhost:3000"]).
-  allowed_origins: []
+  allowed_origins: ["*"]
   # Don't fetch image URLs on a request's behalf; send images inline (base64).
   disable_fetch_requests: true
   api_servers: ["OAI"]
 
 logging:
   log_prompt: false
-  log_generation_params: false
-  log_requests: false
+  log_generation_params: true
+  log_requests: true
 
 model:
   model_dir: /models
@@ -27,8 +27,8 @@ model:
   # itself or a light desktop: it passes with ~1.1 GB in use and doesn't load with ~1.9 GB.
   # max_seq_len is one 256-token page under cache_size: ExLlamaV3 counts the cache in pages and refuses a request
   # that fills the whole window when the two are equal.
-  max_seq_len: 98048
-  cache_size: 98304
+  max_seq_len: 130816
+  cache_size: 131072
   cache_mode: Q4
   gpu_split_auto: true
   autosplit_reserve: [768]

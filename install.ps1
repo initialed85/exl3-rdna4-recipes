@@ -2,10 +2,10 @@
 # Checks GPU, RAM, Windows commit memory, disk space, .wslconfig, and WSL2/Ubuntu,
 # then clones ~/exl3-rdna4-recipes inside Ubuntu and runs setup/setup_wsl2.sh and serve/run_wsl2.sh.
 #
-#   irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
-#   $env:MODEL = "glimmer"; irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
-#   $env:MODEL = "inkling"; irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
-#   $env:DISTRO = "Ubuntu-24.04"; $env:NO_START = "1"; irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.ps1 | iex
+#   $env:MODEL = "glimmer"; irm https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.ps1 | iex
+#   $env:MODEL = "inkling"; irm https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.ps1 | iex
+#   $env:DISTRO = "Ubuntu-24.04"; $env:NO_START = "1"; irm https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.ps1 | iex
 #
 # Environment variables:
 #   MODEL     qwen38 (default), glimmer (3.0 bpw; alias: glimmer30), or inkling
@@ -17,7 +17,7 @@
 
 & {
     $ErrorActionPreference = 'Continue'
-    $scriptUrl = 'https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1'
+    $scriptUrl = 'https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.ps1'
     $isScriptFile = (Test-Path Variable:PSCommandPath) -and (-not [string]::IsNullOrEmpty($PSCommandPath))
 
     function Write-Step {
@@ -813,7 +813,7 @@ fi
         $setupScript = @'
 set -euo pipefail
 MODEL=$1
-REPO_URL='https://github.com/parth-thakre/exl3-rdna4-recipes.git'
+REPO_URL='https://github.com/initialed85/exl3-rdna4-recipes.git'
 REPO_DIR="$HOME/exl3-rdna4-recipes"
 
 case "$REPO_DIR/" in
@@ -847,10 +847,10 @@ elif [ -e "$REPO_DIR" ]; then
     echo "==> Verifying existing $REPO_DIR before running sudo setup"
     origin_url=$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)
     case "$origin_url" in
-        'https://github.com/parth-thakre/exl3-rdna4-recipes'|'https://github.com/parth-thakre/exl3-rdna4-recipes.git'|'git@github.com:parth-thakre/exl3-rdna4-recipes'|'git@github.com:parth-thakre/exl3-rdna4-recipes.git')
+        'https://github.com/initialed85/exl3-rdna4-recipes'|'https://github.com/initialed85/exl3-rdna4-recipes.git'|'git@github.com:initialed85/exl3-rdna4-recipes'|'git@github.com:initialed85/exl3-rdna4-recipes.git')
             ;;
         *)
-            echo "install.ps1: refusing to run sudo setup from $REPO_DIR: origin remote is '${origin_url:-<none>}' (expected parth-thakre/exl3-rdna4-recipes)." >&2
+            echo "install.ps1: refusing to run sudo setup from $REPO_DIR: origin remote is '${origin_url:-<none>}' (expected initialed85/exl3-rdna4-recipes)." >&2
             echo "Inspect or move $REPO_DIR aside and re-run install.ps1, or review and run ./setup/setup_wsl2.sh manually." >&2
             exit 1
             ;;

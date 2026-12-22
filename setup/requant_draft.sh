@@ -1,13 +1,13 @@
 #!/bin/bash
 # Requantize the bf16 DFlash2 draft to EXL3 with the patched exllamav3 converter. Uses the GPU.
 #
-#   setup/requant_draft.sh            3.0 bpw -> models/Qwen3.8-27B-DFlash2-EXL3-3.0bpw (what we run)
+#   setup/requant_draft.sh            3.0 bpw -> models/draft/Qwen3.8-27B-DFlash2-EXL3-3.0bpw (what we run)
 #   setup/requant_draft.sh 3.5        3.5 bpw (not benchmarked)
-#   setup/requant_draft.sh inkling    Inkling 2 Mini's drafter, 8.0 bpw -> models/Inkling-2-Mini-DFlash2-EXL3-8.0bpw
-#   setup/requant_draft.sh qwen4      Qwen4-35B-A3B's drafter, 8.0 bpw -> models/Qwen4-35B-A3B-DFlash2-EXL3-8.0bpw
-#   setup/requant_draft.sh qwen4-6.0  the same at 6.0 bpw -> models/Qwen4-35B-A3B-DFlash2-EXL3-6.0bpw
-#   setup/requant_draft.sh nemochonk  NemoChonk-Nano-95B-A7B's drafter, 4.0 bpw -> models/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw
-#   setup/requant_draft.sh nemochonk-5.0  the same at 5.0 bpw -> models/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-5.0bpw
+#   setup/requant_draft.sh inkling    Inkling 2 Mini's drafter, 8.0 bpw -> models/draft/Inkling-2-Mini-DFlash2-EXL3-8.0bpw
+#   setup/requant_draft.sh qwen4      Qwen4-35B-A3B's drafter, 8.0 bpw -> models/draft/Qwen4-35B-A3B-DFlash2-EXL3-8.0bpw
+#   setup/requant_draft.sh qwen4-6.0  the same at 6.0 bpw -> models/draft/Qwen4-35B-A3B-DFlash2-EXL3-6.0bpw
+#   setup/requant_draft.sh nemochonk  NemoChonk-Nano-95B-A7B's drafter, 4.0 bpw -> models/draft/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw
+#   setup/requant_draft.sh nemochonk-5.0  the same at 5.0 bpw -> models/draft/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-5.0bpw
 #   setup/requant_draft.sh --dry-run  print the command only (before the other argument)
 #
 # Source: incoai/Qwen3.8-27B-DFlash2, revision 015e795645c74b1a0eeef3b570031fb62e769bc5, Apache-2.0
@@ -17,7 +17,7 @@
 # coding prompts ran at 74.5 / 78.5 / 81.6 tok/s with the 4.0 / 6.0 / 8.0 bpw conversions (one request; 151 / 164 / 167
 # combined for three), on the first version of patch 0016; 8.0 bpw measured 82.7 / 165.9 on the final one.
 # Qwen4: RadixArk/Qwen4-35B-A3B-Dflash2, revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7, 395M bf16 parameters,
-# 790,326,352 bytes (setup/download_models.sh qwen4 or qwen4-draft fetches it into DRAFT_DIR, models/ by default). The
+# 790,326,352 bytes (setup/download_models.sh qwen4 or qwen4-draft fetches it into DRAFT_DIR, models/draft by default). The
 # Qwen4 profile runs that BF16 drafter as published: the repo has no license file or tag, so its requants stay on your
 # machine and this recipe doesn't publish one on Hugging Face. 8.0 bpw is 0.52 GB on disk (6.0 bpw: 0.46 GB) and about
 # 250 MiB less VRAM; point draft_model_name in serve/config.qwen4.yml at the output to use it. On Parth's RX 9070 XT
@@ -37,7 +37,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 EXLLAMAV3_DIR=${EXLLAMAV3_DIR:-$ROOT/exllamav3}
-SOURCE=${SOURCE:-$ROOT/models/Qwen3.8-27B-DFlash2-bf16}
+SOURCE=${SOURCE:-$ROOT/models/draft/Qwen3.8-27B-DFlash2-bf16}
 
 dry_run=false
 if [ "${1:-}" = --dry-run ]; then dry_run=true; shift; fi
@@ -45,17 +45,17 @@ bits=${1:-3.0} bits_arg=${1:-3.0}
 name=Qwen3.8-27B-DFlash2 work_name=dflash2
 case $bits in
     3.0|3.5) ;;
-    inkling) bits=8.0 name=Inkling-2-Mini-DFlash2 work_name=inkling-dflash2 SOURCE=${INKLING_SOURCE:-$ROOT/models/Inkling-2-Mini-DFlash2-bf16} ;;
+    inkling) bits=8.0 name=Inkling-2-Mini-DFlash2 work_name=inkling-dflash2 SOURCE=${INKLING_SOURCE:-$ROOT/models/draft/Inkling-2-Mini-DFlash2-bf16} ;;
     qwen4 | qwen4-6.0)
         bits=8.0; [ "$bits_arg" = qwen4-6.0 ] && bits=6.0
-        name=Qwen4-35B-A3B-DFlash2 work_name=qwen4-dflash2 SOURCE=${QWEN4_SOURCE:-$ROOT/models/Qwen4-35B-A3B-DFlash2-bf16} ;;
+        name=Qwen4-35B-A3B-DFlash2 work_name=qwen4-dflash2 SOURCE=${QWEN4_SOURCE:-$ROOT/models/draft/Qwen4-35B-A3B-DFlash2-bf16} ;;
     nemochonk | nemochonk-5.0)
         bits=4.0; [ "$bits_arg" = nemochonk-5.0 ] && bits=5.0
-        name=NemoChonk-Nano-95B-A7B-DFlash2 work_name=nemochonk-dflash2 SOURCE=${NEMOCHONK_SOURCE:-$ROOT/models/NemoChonk-Nano-95B-A7B-DFlash2-bf16} ;;
+        name=NemoChonk-Nano-95B-A7B-DFlash2 work_name=nemochonk-dflash2 SOURCE=${NEMOCHONK_SOURCE:-$ROOT/models/draft/NemoChonk-Nano-95B-A7B-DFlash2-bf16} ;;
     *) echo "usage: $0 [--dry-run] [3.0|3.5|inkling|qwen4|qwen4-6.0|nemochonk|nemochonk-5.0]" >&2; exit 2 ;;
 esac
 
-output=$ROOT/models/$name-EXL3-${bits}bpw
+output=$ROOT/models/draft/$name-EXL3-${bits}bpw
 work=$ROOT/requant_work/$work_name-${bits}bpw
 cmd=(python "$EXLLAMAV3_DIR/convert.py" -i "$SOURCE" -o "$output" -w "$work" -b "$bits"
      --out_scales always -cb mul1 -d 0)
@@ -74,6 +74,6 @@ fi
     echo "$output or $work already exists; remove them to convert again" >&2; exit 1; }
 
 source "$ROOT/setup/env.sh"
-mkdir -p "$ROOT/requant_work"
+mkdir -p "$ROOT/requant_work" "$ROOT/models/draft"
 "${cmd[@]}"
 echo "draft written to $output (you can delete $work)"

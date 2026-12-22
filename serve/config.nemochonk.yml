@@ -74,7 +74,7 @@ draft_model:
   # For structured JSON/tool workloads, DRAFT=dflash2 uses a local 4.0 bpw EXL3 requant of
   # TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 (setup/download_models.sh nemochonk-draft && setup/requant_draft.sh nemochonk).
   draft_mode: mtp
-  draft_model_dir: ../models
+  draft_model_dir: ../models/draft
   draft_model_name: NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw
   draft_cache_mode: Q4
   draft_num_tokens: 3

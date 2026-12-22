@@ -18,7 +18,7 @@ network:
 
 logging:
   log_prompt: false
-  log_generation_params: false
+  log_generation_params: true
   log_requests: false
   # Don't print the API and admin keys at startup, so server logs can be shared.
   log_auth_keys: false
@@ -30,6 +30,10 @@ model:
   # Muse-Glimmer-1.5-30B-EXL3-3.5bpw instead (Honkware/Muse-Glimmer-1.5-30B-exl3-3.5bpw at fc30e5b; 16.2 GB).
   model_name: Muse-Glimmer-1.5-30B-EXL3-3.0bpw
   backend: exllamav3
+  # Fallback sampling from the model's generation_config.json when a request omits it: for 3.5 bpw that is
+  # temperature 1.0, top_p 0.95, top_k 64 (the 3.0 bpw folder has no generation_config.json, so this is a no-op there).
+  # Request parameters still take precedence.
+  use_generation_config: true
   # The cache holds 262,144 tokens; one request can use 261,888 of them (a 256-token page less: config.example.yml
   # says why). CTX=<n>k for another size (CTX=128k container/run.sh, or -e CTX=128k); MODEL=glimmer35 defaults to 128k.
   max_seq_len: 261888
@@ -76,3 +80,7 @@ draft_model:
 memory:
   # The value config.yml sets, pinned here so this profile doesn't move with it.
   sysmem_recurrent_cache: 4096
+  # Second-tier K/V page cache in pinned system RAM (MB, default 0). Pages evicted from the 128k VRAM cache are
+  # parked here and restored on a prefix hit instead of re-prefilling ~60k tokens; 8192 MB holds well over a dozen
+  # 50-64k contexts (check tier_max_tokens in /v1/status after restart). Needs ~8 GiB of the 62 GB system RAM.
+  sysmem_kv_cache: 8192

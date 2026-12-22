@@ -1,10 +1,11 @@
 #!/bin/bash
 # Muse-Glimmer-1.5 profile: Muse-Glimmer-1.5-30B EXL3 (Honkware's mul1 quants) with aktor-lab's DFlash2 drafter and
-# vision (serve/config.glimmer.yml): 3.0 bpw at 256k by default, or 3.5 bpw at 128k, 4-bit cache, up to 2 requests at
-# once. Download the weights first: setup/download_models.sh glimmer (~16.3 GB with the drafter) or glimmer35 (~17.9 GB).
+# vision (serve/config.glimmer.yml): 3.0 bpw at 256k by default, or 3.5 bpw at 128k, 4-bit cache. Download the weights
+# first: setup/download_models.sh glimmer (~16.3 GB with the drafter) or glimmer35 (~17.9 GB).
 #
 #   serve/run_tabby_glimmer.sh                   http://127.0.0.1:8096/v1 (3.0 bpw, 256k shared, 2 slots); needs the card to itself
-#   QUANT=3.5 serve/run_tabby_glimmer.sh         3.5 bpw preset: higher precision, 128k, chunk_size 1024
+#   QUANT=3.5 serve/run_tabby_glimmer.sh         3.5 bpw preset: higher precision, 128k, 4 active slots each up to 131,072 tokens
+#                                                (dense K/V layers in the mapped sysmem arena) + 8 GiB parking tier, 32 draft rows, chunk 1024
 #   CTX=128k serve/run_tabby_glimmer.sh          another context size (any CTX=<n>k from 4k to 1024k; QUANT=3.5 defaults to 128k)
 #   BATCH=1 serve/run_tabby_glimmer.sh           one request at a time (1 to 64)
 #   DRAFT=none serve/run_tabby_glimmer.sh        no drafting (about 3x slower; DRAFT=dflash2 sets the drafter's settings)
@@ -28,17 +29,30 @@ fi
 # Absolute, because run_tabby.sh changes into the TabbyAPI checkout before TabbyAPI reads it
 CONFIG=$(realpath "$CONFIG") || die "can't resolve $CONFIG"
 edits=() tag= quant_model= dl_target=glimmer dl_size=16.3
-# QUANT=3.5: the tested 3.5 bpw preset (128k Q4 KV, 2 slots, 1,024-token prefill chunks). An explicit CTX still
-# overrides its context; QUANT=3.0 (or unset) keeps the config as it is.
+# QUANT=3.5: the tested 3.5 bpw preset (128k Q4 KV, 4 active slots each up to 131,072 tokens, 32 draft rows,
+# 1,024-token prefill chunks, dense K/V offloaded to the mapped host arena by the feature-0029 cache patch).
+# An explicit CTX, BATCH or CHUNK still overrides those; QUANT=3.0 (or unset) keeps the config as it is.
 case ${QUANT:-} in
     '' | 3.0 | 3) ;;
     3.5)
         quant_model=Muse-Glimmer-1.5-30B-EXL3-3.5bpw dl_target=glimmer35 dl_size=17.9
         CTX=${CTX:-128k}
+        BATCH=${BATCH:-4}
         CHUNK=${CHUNK:-1024}
+        # 4-slot 128k dense host KV cache makes the DFlash2 target_hidden projection scratch
+        # (reconstruct_igemm scratch, normally 256 MiB) the next thing to OOM at 16 GB; 2048 caps
+        # the scratch at 64 MiB and is still ~1.8k tok/s aggregate prefill on this card.
+        export EXL3_INT8_SLICE_N=${EXL3_INT8_SLICE_N:-2048}
         grep -Eq '^  model_name: ' "$CONFIG" ||
             die "$CONFIG has no model_name line to change for QUANT=3.5"
-        edits+=(-e "s/^  model_name: .*$/  model_name: $quant_model/")
+        grep -Eq '^  draft_max_rows: [0-9]+$' "$CONFIG" ||
+            die "$CONFIG has no draft_max_rows line to change for QUANT=3.5"
+        edits+=(-e "s/^  model_name: .*$/  model_name: $quant_model/" -e "s/^  draft_max_rows: [0-9]+$/  draft_max_rows: 32/")
+        if grep -Eq '^  sparse_kv_sysmem_layers:' "$CONFIG"; then
+            edits+=(-e "s/^  sparse_kv_sysmem_layers: .*/  sparse_kv_sysmem_layers: 13/")
+        else
+            edits+=(-e "/^  backend: exllamav3\$/a\\  sparse_kv_sysmem_layers: 13")
+        fi
         tag+=".q3.5" ;;
     *) die "QUANT should be 3.0 (the default, 256k) or 3.5 (128k), not $QUANT" ;;
 esac
@@ -48,8 +62,19 @@ if [ -n "${CTX:-}" ]; then
         die "CTX should look like 128k or 256k (4k to 1024k, with the k), not $CTX"
     grep -Eq '^  max_seq_len: [0-9]+$' "$CONFIG" && grep -Eq '^  cache_size: [0-9]+$' "$CONFIG" ||
         die "$CONFIG has no max_seq_len / cache_size lines to change for CTX"
-    # max_seq_len one 256-token page under cache_size, as in serve/run_tabby.sh
-    edits+=(-e "s/^  max_seq_len: [0-9]+$/  max_seq_len: $((k * 1024 - 256))/" -e "s/^  cache_size: [0-9]+$/  cache_size: $((k * 1024))/")
+    if [ "${QUANT:-}" = "3.5" ]; then
+        # 3.5 bpw preset: each of BATCH slots gets the full CTX (dense K/V in mapped host RAM), plus four
+        # 256-token pages of slack so four full contexts can be active at once.
+        slot_max=$((k * 1024))
+        slots=${BATCH:-4}
+        cache_total=$((slot_max * slots + 1024))
+        max_seq=$slot_max
+    else
+        # max_seq_len one 256-token page under cache_size, as in serve/run_tabby.sh
+        max_seq=$((k * 1024 - 256))
+        cache_total=$((k * 1024))
+    fi
+    edits+=(-e "s/^  max_seq_len: [0-9]+$/  max_seq_len: $max_seq/" -e "s/^  cache_size: [0-9]+$/  cache_size: $cache_total/")
     tag+=".${k}k"
 fi
 if [ -n "${BATCH:-}" ]; then

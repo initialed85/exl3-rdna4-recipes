@@ -16,10 +16,10 @@ Downloads the 34.1 GB (`31.8 GiB`) weights once into `~/.cache/exl3-rdna4/models
 
 ```bash
 # Default: 256k Q4 KV, 2 slots, SPLIT=368, adaptive MTP (dyn3 c=0.55), low effort default
-curl -fsSL https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.sh | MODEL=nemochonk bash
+curl -fsSL https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.sh | MODEL=nemochonk bash
 
 # Max speed at 128k context (118-120 tok/s solo / 142-150 tok/s 2-slot live)
-curl -fsSL https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.sh | MODEL=nemochonk CTX=128k SPLIT=352 bash
+curl -fsSL https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.sh | MODEL=nemochonk CTX=128k SPLIT=352 bash
 ```
 
 From an existing clone, run `MODEL=nemochonk container/run.sh`. See [container/README.md](../container/README.md#run) for all container flags.
@@ -120,7 +120,7 @@ Default `MTP dyn3` needs no extra download and is the best all-rounder across co
 
 ```bash
 setup/download_models.sh nemochonk-draft    # 1.84 GB BF16 drafter
-setup/requant_draft.sh nemochonk            # -> models/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw (634 MB disk)
+setup/requant_draft.sh nemochonk            # -> models/draft/NemoChonk-Nano-95B-A7B-DFlash2-EXL3-4.0bpw (634 MB disk)
 DRAFT=dflash2 serve/run_tabby_nemochonk.sh
 ```
 

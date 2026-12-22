@@ -63,10 +63,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           source container/image.sh
-          gh attestation verify "oci://$IMAGE_REPO@$IMAGE_DIGEST" --repo parth-thakre/exl3-rdna4-recipes \
+          gh attestation verify "oci://$IMAGE_REPO@$IMAGE_DIGEST" --repo initialed85/exl3-rdna4-recipes \
               --source-digest "$IMAGE_COMMIT"
   latest:
-    if: github.event_name == 'push' && github.repository == 'parth-thakre/exl3-rdna4-recipes'
+    if: github.event_name == 'push' && github.repository == 'initialed85/exl3-rdna4-recipes'
     needs: image
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -21,13 +21,13 @@ Linux with Docker or Podman — no host ROCm or Python needed. Starts an OpenAI-
 
 ```bash
 # Default: Qwen4-35B-A3B (256k, requires 32 GB RAM + SSD)
-curl -fL https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.sh | bash
+curl -fL https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.sh | bash
 
 # Flagship quality (32 GB RAM): NemoChonk-Nano-95B-A7B (256k, low effort default)
-curl -fL https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.sh | MODEL=nemochonk bash
+curl -fL https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.sh | MODEL=nemochonk bash
 
 # 16 GB RAM machines: swap to Muse-Glimmer-1.5, Qwen3.8, or Inkling
-curl -fL https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.sh | MODEL=glimmer bash
+curl -fL https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.sh | MODEL=glimmer bash
 ```
 
 Presets: `CTX=1m` (Qwen4 1M) · `MODEL=nemochonk` (95B MoE, 256k) · `MODEL=glimmer` (3.0 bpw, 256k) · `MODEL=glimmer35` (3.5 bpw, 128k) · `MODEL=qwen38` (96k) · `MODEL=inkling` (128k).
@@ -38,10 +38,10 @@ Supports **Qwen3.8-27B**, **Muse-Glimmer-1.5** (`3.0 bpw`), and **Inkling 2 Mini
 
 ```powershell
 # Default: Qwen3.8-27B (checks GPU, commit memory, .wslconfig, and Ubuntu WSL2)
-irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.ps1 | iex
 
 # Swap model: Muse-Glimmer-1.5 (3.0 bpw) or Inkling 2 Mini
-$env:MODEL = "glimmer"; irm https://raw.githubusercontent.com/parth-thakre/exl3-rdna4-recipes/main/install.ps1 | iex
+$env:MODEL = "glimmer"; irm https://raw.githubusercontent.com/initialed85/exl3-rdna4-recipes/main/install.ps1 | iex
 ```
 
 Options: `$env:MODEL = "inkling"` · `$env:DISTRO = "Ubuntu-24.04"` · `$env:NO_START = "1"`. Or run manually inside Ubuntu (`~`, not `/mnt/c`): `setup/setup_wsl2.sh && serve/run_wsl2.sh`.
@@ -53,7 +53,7 @@ Options: `$env:MODEL = "inkling"` · `$env:DISTRO = "Ubuntu-24.04"` · `$env:NO_
 Install the [host ROCm packages](docs/troubleshooting.md#host-packages) (~15 GB for `.venv/`), then:
 
 ```bash
-git clone https://github.com/parth-thakre/exl3-rdna4-recipes && cd exl3-rdna4-recipes
+git clone https://github.com/initialed85/exl3-rdna4-recipes && cd exl3-rdna4-recipes
 setup/fetch_deps.sh && setup/make_venv.sh
 setup/build_exllamav3.sh && setup/install_tabby.sh
 setup/download_models.sh && serve/run_tabby_qwen4.sh
@@ -68,7 +68,7 @@ For NemoChonk-Nano-95B: `setup/download_models.sh nemochonk && serve/run_tabby_n
 <details><summary>Copy-paste prompt for Claude Code, Codex, OpenCode, Cursor, or Antigravity (Linux &amp; Windows 11)</summary>
 
 ```text
-Set up https://github.com/parth-thakre/exl3-rdna4-recipes on this machine.
+Set up https://github.com/initialed85/exl3-rdna4-recipes on this machine.
 
 1. Read README.md from the repo first (and docs/wsl2.md if on Windows).
 2. Inspect this machine read-only: OS, GPU/driver, physical RAM (and Windows commit/page file if on Windows), free disk space, and current desktop VRAM usage.

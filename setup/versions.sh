@@ -6,7 +6,8 @@
 # ExLlamaV3 v1.7.5 at 603c31c4 (2026-12-20): includes NemoChonk-Nano-95B-A7B (WideResidual, Gated DeltaProduct,
 # NoPE Sparse MQA, Latent Shortcut MoE, Pixtral Vision), DFlash2 host codebooks, PR #641 adaptive draft reach cut,
 # looped DFlash2 (#713), QSA/DSA hot-token cache, and ROCm/gfx1201 support.
-# Our patch is `git diff <commit> ba2aaf4c`: 28 atomic commits (feat/rdna4-v175-neon-turbo), combining the 5-commit
+# Our patch is `git diff <commit> ba2aaf4c`: 28 atomic commits (feat/rdna4-v175-neon-turbo), plus feature 0029 (dense quantized K/V in the mapped sysmem arena, 4x131k Glimmer35),
+# combining the 5-commit
 # RDNA4 base (split-decode Q4W/tuning, gfx12 WMMA multi-row GEMV including half-integer 1.5/2.5/3.5 bpw, 32-row
 # GatedMLP, GPU-owner tests) with 23 RDNA4 + Zen 5 AVX-512 performance and hardening commits (shortcut CPU-split
 # early issue, fused WideResidual site/collect+RMSNorm, fused DS3 routing, 128x64 GDP direct scan, wave32 coop MoE,
@@ -15,7 +16,7 @@
 # Previous bases are still available:
 #   EXLLAMAV3_COMMIT=7c6c5b1f0abbce20ef7ef2c33148d8914f3fdbaa EXLLAMAV3_PATCH=patches/previous/exllamav3-rdna4-7c6c5b1f.patch
 #   EXLLAMAV3_COMMIT=0662fac591992c6d5f11d041b1cf2136d62e536d EXLLAMAV3_PATCH=patches/previous/exllamav3-rdna4-0662fac.patch
-EXLLAMAV3_GIT_URL=${EXLLAMAV3_GIT_URL:-https://github.com/turboderp-org/exllamav3}
+EXLLAMAV3_GIT_URL=${EXLLAMAV3_GIT_URL:-https://github.com/initialed85/exllamav3}
 EXLLAMAV3_COMMIT=${EXLLAMAV3_COMMIT:-603c31c4bc6c209b9893dbdfcbaebba8753c3807}
 EXLLAMAV3_PATCH=${EXLLAMAV3_PATCH:-patches/exllamav3-rdna4.patch}   # paths are relative to the repo root
 
