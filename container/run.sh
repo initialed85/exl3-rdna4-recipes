@@ -211,6 +211,21 @@ mkdir -p "$MODELS" || die "can't create $MODELS"
 if [ -d "$MODELS/Qwen3.8-27B-DFlash2-EXL3-3.0bpw" ] && [ ! -e "$MODELS/draft/Qwen3.8-27B-DFlash2-EXL3-3.0bpw" ]; then
     mkdir -p "$MODELS/draft" && mv "$MODELS/Qwen3.8-27B-DFlash2-EXL3-3.0bpw" "$MODELS/draft/" || die "can't move the draft into $MODELS/draft"
 fi
+# Warn early on low-RAM hosts before pulling the ~7 GB / ~17 GB image, since Qwen4 and NemoChonk offload routed
+# experts into system RAM.
+if [ "$MODEL" = qwen4 ]; then
+    mem_gib=$(awk '$1 == "MemTotal:" {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null || echo)
+    if [ -n "$mem_gib" ] && [ "$mem_gib" -lt 24 ]; then
+        echo "warning: this machine has ${mem_gib} GiB of RAM; Qwen4 keeps half (or 240/256 at CTX=1m) of its routed" \
+             "experts in RAM (~12-16 GiB drop) and was tested on 32 GB. Use MODEL=qwen38 or MODEL=inkling on 16 GB RAM." >&2
+    fi
+elif [ "$MODEL" = nemochonk ]; then
+    mem_gib=$(awk '$1 == "MemTotal:" {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null || echo)
+    if [ -n "$mem_gib" ] && [ "$mem_gib" -lt 28 ]; then
+        echo "warning: this machine has ${mem_gib} GiB of RAM; NemoChonk keeps 368/512 experts in RAM (~24-28.5 GiB RSS)" \
+             "and requires 32 GB RAM minimum. Use MODEL=glimmer, MODEL=qwen38 or MODEL=inkling on 16 GB RAM." >&2
+    fi
+fi
 # Pull the image before anything else uses it: the capability probes below hide their output, and a running server
 # shouldn't be stopped until its new image is here
 image_pulled=false
@@ -245,12 +260,6 @@ if [ "$MODEL" = inkling ]; then
         "$CT" run --rm "${user_args[@]}" -v "$MODELS:/models" "$IMAGE" download inkling || die "the model download failed (rerun to resume)"
     fi
 elif [ "$MODEL" = qwen4 ]; then
-    # Warn early on 16 GB RAM hosts (whether or not weights are already downloaded), since Qwen4 is the default profile.
-    mem_gib=$(awk '$1 == "MemTotal:" {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null || echo)
-    if [ -n "$mem_gib" ] && [ "$mem_gib" -lt 24 ]; then
-        echo "warning: this machine has ${mem_gib} GiB of RAM; Qwen4 keeps half (or 240/256 at CTX=1m) of its routed" \
-             "experts in RAM (~12-16 GiB drop) and was tested on 32 GB. Use MODEL=qwen38 or MODEL=inkling on 16 GB RAM." >&2
-    fi
     # Images published before Qwen4 support refuse MODEL=qwen4, or (before 2026-12-03) ignore it and download and serve
     # Qwen3.8; those from before the 3.65 bpw DFlash2 profile or CTX=1m/VISION support lack those features. Pull once if
     # the local image is missing or older than what this run asks for.
@@ -346,11 +355,6 @@ elif [ "$MODEL" = glimmer ] || [ "$MODEL" = glimmer35 ]; then
         "$CT" run --rm "${user_args[@]}" -v "$MODELS:/models" "$IMAGE" download "$dl_target" || die "the model download failed (rerun to resume)"
     fi
 elif [ "$MODEL" = nemochonk ]; then
-    mem_gib=$(awk '$1 == "MemTotal:" {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null || echo)
-    if [ -n "$mem_gib" ] && [ "$mem_gib" -lt 28 ]; then
-        echo "warning: this machine has ${mem_gib} GiB of RAM; NemoChonk keeps 368/512 experts in RAM (~24-28.5 GiB RSS)" \
-             "and requires 32 GB RAM minimum. Use MODEL=glimmer, MODEL=qwen38 or MODEL=inkling on 16 GB RAM." >&2
-    fi
     has_nemochonk() {
         local err rc=0
         err=$("$CT" run --rm --entrypoint sh "$IMAGE" -c \

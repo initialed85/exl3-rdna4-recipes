@@ -35,6 +35,7 @@ Rootless Podman on Fedora 44 and 45 used the RX 9070 XT. The full 256k and 1M sw
   Cold code ran at 134.0 tok/s and 25k needle recall at 2,344 tok/s, with 0 allocation retries.
   The `medium` effort alias returned `410` and the `get_weather` tool call passed.
 - **Qwen4 at native 1M** also passed a [Podman smoke test](../notes/measurements.md#qwen4-35b-a3b-2026-12-04) on an earlier build.
+- **NemoChonk-Nano-95B-A7B** (`MODEL=nemochonk`) and **Muse-Glimmer-1.5-30B** (`MODEL=glimmer` / `MODEL=glimmer35`) passed full-default Podman verification on the pinned `v1.7.5` image ([`image.sh`](image.sh)): NemoChonk at `256k` (`BATCH=2`, `SPLIT=368`, offloaded Pixtral vision, MTP `dyn3`) passed coding, 2-slot concurrency, vision, tool calling, and 7.5k/15k prefill (`2,048–2,094 tok/s`); Muse-Glimmer `3.0 bpw` (`256k`, `BATCH=2`) and `3.5 bpw` (`128k`, `BATCH=2`) passed coding, 2-slot concurrency, vision, tool calling, and `3.5 bpw` `130.5k` full-context recall (`1,424 tok/s` prefill, `84.7 tok/s` decode). Full benchmark sweeps and quality evaluations are in [`notes/measurements.md`](../notes/measurements.md).
 - **Docker**, the Omarchy default, supports rootful and rootless use. Both paths remain untested.
 
 `install.sh`, `container/run.sh` and `entrypoint.sh download` default to Qwen4 (~39.6 GB, 32 GB RAM).
