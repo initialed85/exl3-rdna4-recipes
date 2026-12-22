@@ -243,7 +243,7 @@ and `test_wmma_gemv.py` `worst relative error 5.6e-06`.
 ### RDNA4 WMMA comparison
 
 This comparison tests plain ExLlamaV3 `dev` at `7c6c5b1f` against the 6-commit RDNA4 rebase at `53b2b117`.
-[`setup/versions.sh`](../setup/versions.sh) now pins `7c6c5b1f` + `53b2b117` + TabbyAPI `993867f`. These runs used an RX 9070 XT (16 GB), Ryzen 7 9700X,
+At that snapshot, [`setup/versions.sh`](../setup/versions.sh) pinned `7c6c5b1f` + `53b2b117` + TabbyAPI `993867f` (superseded by `v1.7.5` `603c31c4` + `ba2aaf4c` + TabbyAPI `d6c644d` above). These runs used an RX 9070 XT (16 GB), Ryzen 7 9700X,
 32 GB RAM and ROCm 7.2 with `reasoning_effort="high"` and a 32k Q4 KV cache. All rates are decode tokens per second.
 
 | Qwen4-35B-A3B · 3.65 bpw | Batch 1 | Batch 4 |

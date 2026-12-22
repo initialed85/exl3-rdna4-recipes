@@ -23,5 +23,4 @@ SOFTWARE.
 This license covers the scripts, notes and kernel experiments in this
 repository. It does not cover the files in patches/: they are modifications of
 exllamav3 (MIT, Copyright (c) 2025 Turboderp) and are distributed under
-exllamav3's license. patches/optional/ holds a pull request to exllamav3 by its
-author (see patches/README.md).
+exllamav3's license (see patches/README.md).

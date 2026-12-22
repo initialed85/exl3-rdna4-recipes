@@ -27,16 +27,19 @@ The host needs no ROCm, compiler, or Python.
 
 ### Tested configurations
 
-Rootless Podman on Fedora 44 and 45 used the RX 9070 XT. The full 256k and 1M sweeps used a host install.
+Rootless Podman on Fedora 44 and 45 used the RX 9070 XT. Every profile below passed end-to-end verification at its full defaults on the pinned `v1.7.5` image ([`image.sh`](image.sh), `sha256:48c0a9a4...`, built from `b057b79`) — including coding, full-slot concurrency, tool calling, vision, and near-full-context verbatim needle recall:
 
-- **Qwen3.8 and Inkling** matched host speed and passed the local-ai registry gates.
-- **Qwen4 at 256k** passed a smoke test on `ghcr.io/parth-thakre/exl3-rdna4@sha256:c56097e8...`, built from `67bc5af` on `e900f844`.
-  With `chunk_size: 2048` the model loaded in 68.6 s at 14,135 MiB VRAM using 7 `avx512-vbmi` threads.
-  Cold code ran at 134.0 tok/s and 25k needle recall at 2,344 tok/s, with 0 allocation retries.
-  The `medium` effort alias returned `410` and the `get_weather` tool call passed.
-- **Qwen4 at native 1M** also passed a [Podman smoke test](../notes/measurements.md#qwen4-35b-a3b-2026-12-04) on an earlier build.
-- **NemoChonk-Nano-95B-A7B** (`MODEL=nemochonk`) and **Muse-Glimmer-1.5-30B** (`MODEL=glimmer` / `MODEL=glimmer35`) passed full-default Podman verification on the pinned `v1.7.5` image ([`image.sh`](image.sh)): NemoChonk at `256k` (`BATCH=2`, `SPLIT=368`, offloaded Pixtral vision, MTP `dyn3`) passed coding, 2-slot concurrency, vision, tool calling, and 7.5k/15k prefill (`2,048–2,094 tok/s`); Muse-Glimmer `3.0 bpw` (`256k`, `BATCH=2`) and `3.5 bpw` (`128k`, `BATCH=2`) passed coding, 2-slot concurrency, vision, tool calling, and `3.5 bpw` `130.5k` full-context recall (`1,424 tok/s` prefill, `84.7 tok/s` decode). Full benchmark sweeps and quality evaluations are in [`notes/measurements.md`](../notes/measurements.md).
-- **Docker**, the Omarchy default, supports rootful and rootless use. Both paths remain untested.
+| Profile | Defaults verified | Coding | Full-slot concurrent | Vision / Tools | Near-full-context needle | Peak VRAM |
+|---|---|---|---|---|---|---|
+| **`MODEL=nemochonk`** | `256k`, `BATCH=2`, `SPLIT=368`, MTP `dyn3` | pass | pass (2 slots, `99.8 tok/s` agg) | pass / pass | pass (`240.0k` tok, `1,937 tok/s` prefill) | `16,136 MiB` (`0` retries) |
+| **`MODEL=qwen4`** | `256k`, `BATCH=4`, `SPLIT=128`, DFlash2 | pass (`102.6 tok/s`) | pass (4 slots, `160.5 tok/s` agg) | pass / pass | pass (`240.0k` tok, `2,884 tok/s` prefill) | `15,175 MiB` (`0` retries) |
+| **`MODEL=glimmer`** | `256k`, `BATCH=2`, `3.0 bpw`, DFlash2 | pass (`105.3 tok/s`) | pass (2 slots, `183.8 tok/s` agg) | pass / pass | pass (`240.1k` tok, `1,246 tok/s` prefill, `68.3` dec) | `16,242 MiB` |
+| **`MODEL=glimmer35`** | `128k`, `BATCH=2`, `3.5 bpw`, DFlash2 | pass (`104.8 tok/s`) | pass (2 slots, `172.3 tok/s` agg) | pass / pass | pass (`120.1k` tok, `1,455 tok/s` prefill, `78.5` dec) | `15,905 MiB` |
+| **`MODEL=qwen38`** | `96k`, `BATCH=3`, DFlash2 | pass (`76.6 tok/s`) | pass (3 slots, `57.1 tok/s` agg) | — / pass | pass (`89.9k` tok, `1,079 tok/s` prefill, `50.7` dec) | `14,769 MiB` |
+| **`MODEL=inkling`** | `128k`, `BATCH=3`, DFlash2 | pass (`146.0 tok/s`) | pass (3 slots, `217.0 tok/s` agg) | — / — | pass (`120.0k` tok, `2,041 tok/s` prefill, `85.8` dec) | `15,966 MiB` |
+
+- **Qwen4 at native 1M** also passed a [Podman smoke test](../notes/measurements.md#qwen4-35b-a3b-2026-12-04) on an earlier build; full host benchmark sweeps and quality evaluations are in [`notes/measurements.md`](../notes/measurements.md).
+- **Docker**, the Omarchy default, supports rootful and rootless use (Podman was used for the runs above).
 
 `install.sh`, `container/run.sh` and `entrypoint.sh download` default to Qwen4 (~39.6 GB, 32 GB RAM).
 Existing Qwen3.8 users can pass `MODEL=qwen38` or `MODEL=qwen`.

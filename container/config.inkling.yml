@@ -50,8 +50,8 @@ model:
 
 draft_model:
   # inco.ai's DFlash2 drafter for Inkling 2 Mini (incoai/Inkling-2-Mini-DFlash2, Apache-2.0) as EXL3 8.0 bpw
-  # (setup/requant_draft.sh inkling; setup/download_models.sh inkling fetches it). ExLlamaV3 runs it on Inkling's looped
-  # layers with this recipe's patch (patches/features/0016). 0.60 GB on disk, about 330 MiB more VRAM than the MTP head.
+  # (setup/requant_draft.sh inkling; setup/download_models.sh inkling fetches it). ExLlamaV3 v1.7.5 runs it on Inkling's
+  # looped layers natively (upstreamed from our earlier patch). 0.60 GB on disk, about 330 MiB more VRAM than the MTP head.
   # MODEL=inkling DRAFT=mtp container/run.sh (or -e DRAFT=mtp) goes back to the MTP head (draft_mode: mtp, 2 tokens, no row ceiling).
   draft_mode: model
   draft_model_dir: /models/draft

@@ -88,8 +88,8 @@ model:
 
 draft_model:
   # RadixArk's DFlash2 drafter for Qwen4-35B-A3B (RadixArk/Qwen4-35B-A3B-Dflash2 at cb9d9b2: 395M parameters, 0.79 GB
-  # in BF16 as published; setup/download_models.sh qwen4 fetches it). ExLlamaV3 feeds it the collapsed hidden states of
-  # Qwen4's GatedResidual blocks with this recipe's patch (patches/features/0017); without that, greedy coding prompts
+  # in BF16 as published; setup/download_models.sh qwen4 fetches it). ExLlamaV3 v1.7.5 feeds it the collapsed hidden
+  # states of Qwen4's GatedResidual blocks natively (upstreamed from our earlier patch); without that, greedy coding prompts
   # accepted about 3.0 tokens per step instead of 4.8 to 5.0 (on the earlier 3.05 bpw quant). Its 5 layers attend over
   # a 2,048-token sliding window, so its 4-bit cache stays about 2.5 MB at any context. The repo has no license, so
   # this recipe publishes no EXL3 copy: setup/requant_draft.sh qwen4 makes an 8.0 bpw one locally (0.52 GB on disk and
