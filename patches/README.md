@@ -5,13 +5,13 @@ TabbyAPI needs no patch because it accepts ROCm GPUs natively since `2fd6cc7` (t
 
 | File | Applied by `setup/build_exllamav3.sh` | Contents |
 |---|---|---|
-| `exllamav3-rdna4.patch` | Always | Full combined diff: `git diff 603c31c4 ba2aaf4c` (59 files). |
-| `features/*.patch` | No | Same changes split into 28 atomic commits for reading and review. |
+| `exllamav3-rdna4.patch` | Always | Full combined diff: `git diff 603c31c4 6329d38f` (60 files). |
+| `features/*.patch` | No | Same changes split into 29 atomic commits for reading and review. |
 | `previous/exllamav3-rdna4-7c6c5b1f.patch` | Only if you select the `7c6c5b1f` base (`setup/versions.sh`) | Unchanged 6-commit patch for the previous `7c6c5b1f` base. |
 | `previous/exllamav3-rdna4-0662fac.patch` | Only if you select the `0662fac` base (`setup/versions.sh`) | Unchanged patch for the older `0662fac` base. |
 | `previous/pr423-dflash2-rejection-sampling-0662fac.patch` | Only with `WITH_PR423=1` on the `0662fac` base | Open upstream PR #423 by Rafa ([@rafatxf](https://github.com/rafatxf)), including review fixes. |
 
-`feat/rdna4-v175-neon-turbo` (tip `ba2aaf4c`) is our verified branch on `v1.7.5` (`603c31c4`). The combined patch is the validated artifact that `setup/build_exllamav3.sh` compiles. The 28 files in `features/` are `git format-patch` output from `603c31c4..ba2aaf4c`; applying `exllamav3-rdna4.patch` with `git apply` or all 28 patches in order with `git am` on `603c31c4` yields the byte-identical tree (`2bc52258`).
+`feat/rdna4-v175-neon-turbo` (tip `6329d38f`, pushed to `initialed85/exllamav3`) is our verified branch on `v1.7.5` (`603c31c4`). The combined patch is the validated artifact that `setup/build_exllamav3.sh` compiles. The 29 files in `features/` are `git format-patch` output from `603c31c4..6329d38f`; applying `exllamav3-rdna4.patch` with `git apply` or all 29 patches in order with `git am` on `603c31c4` yields the byte-identical tree (`cdb4b03f`).
 
 ## Commit breakdown
 
@@ -54,7 +54,9 @@ To isolate a regression, [retry with upstream kernel settings](../docs/troublesh
 20. `0023` (`f3ae1766`): fuse `routed_latent_norm` RMSNorm into `moe_split_collect_add_norm_flags` (`-28` launches/step; `660` total steady-state launches/iter).
 21. `0025`–`0028` (`348968fc`, `5878ba81`, `31dcefe7`, `ba2aaf4c`): Phase 5 hardening — packed 64-bit `(gen, nt)` atomic `StagePool`, separate `__shared__ float s_inv` + bit-exact `norm.cu` parity (`144/144` multi-row `torch.equal`), transactional prefill & stage ring, abort-gated flag publishes + CAS-max monotonic poison + CUDA-memops watchdog through `shutdown()` GPU stream drainage, single-expert `act=6` fallback, GDP direct-scan slot validation, unified/sanitized stats JSON loader, DS3 graph-capture fallback, and full-`iterate()` hot-poll cleanup.
 
-All fixes from the independent adversarial reviews ([`notes/reviews.md`](../notes/reviews.md)) are folded into these 28 commits.
+22. `0029` (`6329d38f`): allow dense quantized K/V cache layers (`CacheLayer_quant`) to allocate their K/V tensors in the mapped pinned sysmem arena (`alloc_sysmem_views`), freeing VRAM for 4 active x 131,072-token Glimmer35 slots on 16 GB (host-KV decode is slower at full depth; the sysmem parking tier is unchanged).
+
+All fixes from the independent adversarial reviews ([`notes/reviews.md`](../notes/reviews.md)) are folded into these 28 commits, plus feature 0029 below.
 
 ## Porting history
 

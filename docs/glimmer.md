@@ -43,7 +43,7 @@ Short-context code speed is nearly identical on both presets. **3.0 bpw** buys d
 |:---|---:|---:|
 | Preset selector | `MODEL=glimmer` / default | `MODEL=glimmer35` / `QUANT=3.5` |
 | Total download (with drafter) | 16.3 GB | 17.9 GB |
-| Shared Q4 KV cache / slots | 256k / 2 | 128k / 2 |
+| Shared Q4 KV cache / slots | 256k / 2 | 128k / 4 active slots each up to 131,072 (dense 13 global-layer K/V in mapped host RAM via feature 0029; 8 GiB sysmem parking tier) |
 | `chunk_size` | 2,048 | 1,024 |
 | Card VRAM after load | 15,102 MiB | 15,150 MiB |
 | Peak card VRAM (longest needle) | 16,243 MiB (at 248k) | 15,905 MiB (at 124k) |
@@ -58,7 +58,7 @@ Pick **3.0 bpw** if your workflows regularly pass 128k tokens; pick **3.5 bpw** 
 
 | Variable | Behavior |
 |:---|:---|
-| `QUANT` | `3.0` (default, 256k, `chunk_size: 2048`) or `3.5` (128k, `chunk_size: 1024`). Container uses `MODEL=glimmer35`. |
+| `QUANT` | `3.0` (default, 256k, `chunk_size: 2048`) or `3.5` (128k, 4 active slots x 131,072 via dense host-KV offload, `chunk_size: 1024`; needs ~24 GB host RAM with the 8 GiB parking tier). Container uses `MODEL=glimmer35`. |
 | `CTX` | `4k`–`1024k`. Verified at `256k` (`3.0 bpw`) and `128k` (`3.5 bpw`). |
 | `BATCH` | Concurrent slots (default `2`). |
 | `DRAFT` | `dflash2` (default) or `none` (drops code throughput ~3×, frees drafter VRAM). |

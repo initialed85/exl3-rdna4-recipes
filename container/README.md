@@ -19,7 +19,7 @@ Weights download once to the host and mount read-only. [Jump to launch commands]
   - **NemoChonk-Nano-95B-A7B (`MODEL=nemochonk`):** requires **32 GB of system RAM minimum** (close memory-heavy apps; `24–28.5 GiB` RSS with 368/512 CPU experts and offloaded Pixtral vision — 64 GB RAM gives generous headroom) and a dedicated 16 GB GPU (`14.8–16.1 GiB` peak VRAM, 0 retries at `SPLIT=368` `256k` or `SPLIT=352` `128k`; raise `SPLIT` to `384–400` or lower `CTX` if sharing with a desktop).
   - **Qwen3.8-27B (`MODEL=qwen38`):** 16 GB RAM; 96k fits next to a ~1.9 GB desktop, 128k needs a free card or light desktop (~1 GB).
   - **Inkling 2 Mini (`MODEL=inkling`):** 16 GB RAM; needs a free card at default (128k, 3 slots); next to a light desktop (~1 GB), use `BATCH=1 CTX=64k` or `DRAFT=mtp BATCH=1` (keeps 128k).
-  - **Muse-Glimmer-1.5 (`MODEL=glimmer` / `MODEL=glimmer35`):** 16 GB RAM; needs a dedicated GPU (`3.0 bpw` at 256k peaked at `16,243 / 16,304 MiB` on host; `3.5 bpw` at 128k peaked at `15,905 MiB`; neither tested next to a desktop — see [sharing tips](../docs/glimmer.md#sharing-the-gpu)).
+  - **Muse-Glimmer-1.5 (`MODEL=glimmer` / `MODEL=glimmer35`):** 24 GB RAM with the 8 GiB sysmem parking tier (and ~2 GiB more pinned for the 4x131k dense host KV on glimmer35); needs a dedicated GPU (`3.0 bpw` at 256k peaked at `16,243 / 16,304 MiB` on host; `3.5 bpw` at 128k peaked at `15,905 MiB`; neither tested next to a desktop — see [sharing tips](../docs/glimmer.md#sharing-the-gpu)).
 - Docker or Podman.
 - The `amdgpu` kernel driver, included in current distro kernels (check that `/dev/kfd` exists).
 
@@ -34,7 +34,7 @@ Rootless Podman on Fedora 44 and 45 used the RX 9070 XT. Every profile below pas
 | **`MODEL=nemochonk`** | `256k`, `BATCH=2`, `SPLIT=368`, MTP `dyn3` | pass | pass (2 slots, `99.8 tok/s` agg) | pass / pass | pass (`240.0k` tok, `1,937 tok/s` prefill) | `16,136 MiB` (`0` retries) |
 | **`MODEL=qwen4`** | `256k`, `BATCH=4`, `SPLIT=128`, DFlash2 | pass (`102.6 tok/s`) | pass (4 slots, `160.5 tok/s` agg) | pass / pass | pass (`240.0k` tok, `2,884 tok/s` prefill) | `15,175 MiB` (`0` retries) |
 | **`MODEL=glimmer`** | `256k`, `BATCH=2`, `3.0 bpw`, DFlash2 | pass (`105.3 tok/s`) | pass (2 slots, `183.8 tok/s` agg) | pass / pass | pass (`240.1k` tok, `1,246 tok/s` prefill, `68.3` dec) | `16,242 MiB` |
-| **`MODEL=glimmer35`** | `128k`, `BATCH=2`, `3.5 bpw`, DFlash2 | pass (`104.8 tok/s`) | pass (2 slots, `172.3 tok/s` agg) | pass / pass | pass (`120.1k` tok, `1,455 tok/s` prefill, `78.5` dec) | `15,905 MiB` |
+| **`MODEL=glimmer35`** (old pinned image; fork now defaults `BATCH=4` with dense host-KV offload) | `128k`, `BATCH=2`, `3.5 bpw`, DFlash2 | pass (`104.8 tok/s`) | pass (2 slots, `172.3 tok/s` agg) | pass / pass | pass (`120.1k` tok, `1,455 tok/s` prefill, `78.5` dec) | `15,905 MiB` |
 | **`MODEL=qwen38`** | `96k`, `BATCH=3`, DFlash2 | pass (`76.6 tok/s`) | pass (3 slots, `57.1 tok/s` agg) | — / pass | pass (`89.9k` tok, `1,079 tok/s` prefill, `50.7` dec) | `14,769 MiB` |
 | **`MODEL=inkling`** | `128k`, `BATCH=3`, DFlash2 | pass (`146.0 tok/s`) | pass (3 slots, `217.0 tok/s` agg) | — / — | pass (`120.0k` tok, `2,041 tok/s` prefill, `85.8` dec) | `15,966 MiB` |
 
@@ -76,7 +76,7 @@ MODEL=nemochonk CTX=128k SPLIT=352 container/run.sh  # faster 128k profile (118-
 MODEL=qwen38 container/run.sh          # Qwen3.8-27B (~14.3 GB, 96k; CTX=128k for 128k; alias: MODEL=qwen)
 MODEL=inkling container/run.sh         # Inkling 2 Mini (~13.3 GB, 128k; light desktop: BATCH=1 CTX=64k or DRAFT=mtp BATCH=1)
 MODEL=glimmer container/run.sh         # Muse-Glimmer-1.5-30B 3.0 bpw (~16.3 GB, 256k, 2 slots; alias: MODEL=glimmer30)
-MODEL=glimmer35 container/run.sh       # Muse-Glimmer-1.5-30B 3.5 bpw (~17.9 GB, 128k, 2 slots, higher precision)
+MODEL=glimmer35 container/run.sh       # Muse-Glimmer-1.5-30B 3.5 bpw (~17.9 GB, 128k, 4 slots each up to 131,072, higher precision)
 
 container/run.sh logs
 container/run.sh stop
